@@ -1,0 +1,80 @@
+{
+  "case_id": "min_example_iris",
+  "title": "Iris-style minimal example (synthetic, 24 rows)",
+  "output_contract": {
+    "case_id": "string",
+    "figures": "list of rendered figures with captions",
+    "summary": "string"
+  },
+  "dataset": {
+    "name": "synthetic_iris",
+    "rows": [
+      {"species": "setosa", "sepal_length_cm": 5.1, "sepal_width_cm": 3.5, "petal_length_cm": 1.4, "petal_width_cm": 0.2},
+      {"species": "setosa", "sepal_length_cm": 4.9, "sepal_width_cm": 3.0, "petal_length_cm": 1.4, "petal_width_cm": 0.2},
+      {"species": "setosa", "sepal_length_cm": 4.7, "sepal_width_cm": 3.2, "petal_length_cm": 1.3, "petal_width_cm": 0.2},
+      {"species": "setosa", "sepal_length_cm": 5.0, "sepal_width_cm": 3.6, "petal_length_cm": 1.5, "petal_width_cm": 0.3},
+      {"species": "setosa", "sepal_length_cm": 5.4, "sepal_width_cm": 3.9, "petal_length_cm": 1.7, "petal_width_cm": 0.4},
+      {"species": "setosa", "sepal_length_cm": 4.6, "sepal_width_cm": 3.4, "petal_length_cm": 1.4, "petal_width_cm": 0.3},
+      {"species": "versicolor", "sepal_length_cm": 7.0, "sepal_width_cm": 3.2, "petal_length_cm": 4.7, "petal_width_cm": 1.4},
+      {"species": "versicolor", "sepal_length_cm": 6.4, "sepal_width_cm": 3.2, "petal_length_cm": 4.5, "petal_width_cm": 1.5},
+      {"species": "versicolor", "sepal_length_cm": 6.9, "sepal_width_cm": 3.1, "petal_length_cm": 4.9, "petal_width_cm": 1.5},
+      {"species": "versicolor", "sepal_length_cm": 5.5, "sepal_width_cm": 2.3, "petal_length_cm": 4.0, "petal_width_cm": 1.3},
+      {"species": "versicolor", "sepal_length_cm": 6.5, "sepal_width_cm": 2.8, "petal_length_cm": 4.6, "petal_width_cm": 1.5},
+      {"species": "versicolor", "sepal_length_cm": 5.7, "sepal_width_cm": 2.8, "petal_length_cm": 4.5, "petal_width_cm": 1.3},
+      {"species": "virginica", "sepal_length_cm": 6.3, "sepal_width_cm": 3.3, "petal_length_cm": 6.0, "petal_width_cm": 2.5},
+      {"species": "virginica", "sepal_length_cm": 5.8, "sepal_width_cm": 2.7, "petal_length_cm": 5.1, "petal_width_cm": 1.9},
+      {"species": "virginica", "sepal_length_cm": 7.1, "sepal_width_cm": 3.0, "petal_length_cm": 5.9, "petal_width_cm": 2.1},
+      {"species": "virginica", "sepal_length_cm": 6.3, "sepal_width_cm": 2.9, "petal_length_cm": 5.6, "petal_width_cm": 1.8},
+      {"species": "virginica", "sepal_length_cm": 6.5, "sepal_width_cm": 3.0, "petal_length_cm": 5.8, "petal_width_cm": 2.2},
+      {"species": "virginica", "sepal_length_cm": 7.7, "sepal_width_cm": 3.8, "petal_length_cm": 6.7, "petal_width_cm": 2.2},
+      {"species": "virginica", "sepal_length_cm": 7.2, "sepal_width_cm": 3.6, "petal_length_cm": 6.1, "petal_width_cm": 2.5},
+      {"species": "virginica", "sepal_length_cm": 6.9, "sepal_width_cm": 3.2, "petal_length_cm": 5.7, "petal_width_cm": 2.3},
+      {"species": "virginica", "sepal_length_cm": 6.7, "sepal_width_cm": 3.0, "petal_length_cm": 5.2, "petal_width_cm": 2.0},
+      {"species": "virginica", "sepal_length_cm": 6.6, "sepal_width_cm": 2.9, "petal_length_cm": 5.5, "petal_width_cm": 2.2},
+      {"species": "virginica", "sepal_length_cm": 6.5, "sepal_width_cm": 3.0, "petal_length_cm": 5.9, "petal_width_cm": 2.0},
+      {"species": "virginica", "sepal_length_cm": 6.4, "sepal_width_cm": 3.1, "petal_length_cm": 5.6, "petal_width_cm": 2.1}
+    ],
+    "dictionary": [
+      {"column": "species", "label": "Species", "type": "categorical"},
+      {"column": "sepal_length_cm", "label": "Sepal length", "type": "continuous", "unit": "cm"},
+      {"column": "sepal_width_cm", "label": "Sepal width", "type": "continuous", "unit": "cm"},
+      {"column": "petal_length_cm", "label": "Petal length", "type": "continuous", "unit": "cm"},
+      {"column": "petal_width_cm", "label": "Petal width", "type": "continuous", "unit": "cm"}
+    ]
+  },
+  "figure_requests": [
+    {
+      "figure_id": "F1",
+      "purpose": "comparison",
+      "x": "species",
+      "y": "sepal_length_cm",
+      "error_bar": "se",
+      "x_label": "Species",
+      "y_label": "Sepal length",
+      "y_unit": "cm",
+      "title": "Sepal length across species",
+      "panel": "a"
+    },
+    {
+      "figure_id": "F2",
+      "purpose": "correlation",
+      "x": "petal_length_cm",
+      "y": "petal_width_cm",
+      "group": "species",
+      "fit_group": true,
+      "x_label": "Petal length",
+      "x_unit": "cm",
+      "y_label": "Petal width",
+      "y_unit": "cm",
+      "title": "Petal length vs width by species",
+      "panel": "b"
+    },
+    {
+      "figure_id": "F3",
+      "purpose": "correlation",
+      "chart_hint": "heatmap",
+      "title": "Correlation structure",
+      "panel": "c"
+    }
+  ]
+}
