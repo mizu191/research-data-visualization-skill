@@ -328,7 +328,6 @@ def _incomplete_beta(x: float, a: float, b: float, eps: float = 1e-12) -> float:
         return 1.0
     lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
     front = math.exp(math.log(x) * a + math.log(1.0 - x) * b - lbeta) / a
-    f = 1.0
     c = 1.0
     d = 1.0 - (a + b) * x / (a + 1.0)
     if abs(d) < 1e-30:
@@ -358,7 +357,285 @@ def _incomplete_beta(x: float, a: float, b: float, eps: float = 1e-12) -> float:
         h *= delta
         if abs(delta - 1.0) < eps:
             break
-    return front * (f * h - 1.0)
+    return front * h
+
+
+def _regularized_gamma_lower(a: float, x: float, terms: int = 2000) -> float:
+    """Regularized lower incomplete gamma P(a, x) via series (x < a+1)."""
+    gln = math.lgamma(a)
+    ap = a
+    delta = 1.0 / a
+    total = delta
+    for _ in range(terms):
+        ap += 1.0
+        delta *= x / ap
+        total += delta
+        if abs(delta) < abs(total) * 1e-15:
+            break
+    return total * math.exp(-x + a * math.log(x) - gln)
+
+
+def _regularized_gamma_upper_cf(a: float, x: float, terms: int = 2000) -> float:
+    """Regularized upper incomplete gamma Q(a, x) via Lentz continued fraction."""
+    gln = math.lgamma(a)
+    b = x + 1.0 - a
+    c = 1e300  # 1/FPMIN: a large initial value, not a tiny one
+    d = 1.0 / b
+    h = d
+    for i in range(1, terms):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < 1e-300:
+            d = 1e-300
+        c = b + an / c
+        if abs(c) < 1e-300:
+            c = 1e-300
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            break
+    return math.exp(-x + a * math.log(x) - gln) * h
+
+
+def _regularized_gamma_upper(a: float, x: float) -> float:
+    """Regularized upper incomplete gamma Q(a, x)."""
+    if x < 0.0 or a <= 0.0:
+        return float("nan")
+    if x == 0.0:
+        return 1.0
+    if x < a + 1.0:
+        return 1.0 - _regularized_gamma_lower(a, x)
+    return _regularized_gamma_upper_cf(a, x)
+
+
+def chi2_sf(x: float, df: float) -> float:
+    """Chi-square survival function (right-tail p-value)."""
+    if x < 0.0 or df <= 0.0:
+        return float("nan")
+    return _regularized_gamma_upper(df / 2.0, x / 2.0)
+
+
+def f_dist_sf(f: float, df1: float, df2: float) -> float:
+    """F survival function (right-tail p-value)."""
+    if f < 0.0 or df1 <= 0.0 or df2 <= 0.0:
+        return float("nan")
+    x = df2 / (df2 + df1 * f)
+    return _incomplete_beta(x, df2 / 2.0, df1 / 2.0)
+
+
+def welch_t_test(a: list[float], b: list[float]) -> dict:
+    """Welch's two-sample t-test (unequal variance, two-sided)."""
+    xa = np.array([float(v) for v in a if _is_finite(v)])
+    xb = np.array([float(v) for v in b if _is_finite(v)])
+    na, nb = int(xa.size), int(xb.size)
+    if na < 2 or nb < 2:
+        return {"n1": na, "n2": nb, "t": None, "df": None, "p": None,
+                "reason": "need >=2 observations per group"}
+    va, vb = float(np.var(xa, ddof=1)), float(np.var(xb, ddof=1))
+    if va == 0.0 and vb == 0.0:
+        return {"n1": na, "n2": nb, "t": None, "df": None, "p": None,
+                "reason": "both groups have zero variance"}
+    se = math.sqrt(va / na + vb / nb)
+    t = float((np.mean(xa) - np.mean(xb)) / se)
+    num = (va / na + vb / nb) ** 2
+    den = (va / na) ** 2 / (na - 1) + (vb / nb) ** 2 / (nb - 1)
+    df = float(num / den) if den > 0 else float(na + nb - 2)
+    p = float(_two_tailed_t_p(t, df))
+    return {"n1": na, "n2": nb, "t": t, "df": df, "p": p, "reason": None}
+
+
+def one_way_anova(groups: list[list[float]]) -> dict:
+    """One-way ANOVA F-test (k >= 2 groups)."""
+    arrs = [np.array([float(v) for v in g if _is_finite(v)]) for g in groups]
+    arrs = [a for a in arrs if a.size > 0]
+    k = len(arrs)
+    if k < 2:
+        return {"k": k, "F": None, "df1": None, "df2": None, "p": None,
+                "reason": "need >=2 groups"}
+    n_total = int(sum(a.size for a in arrs))
+    grand = float(np.concatenate(arrs).mean()) if n_total else 0.0
+    ss_between = float(sum(a.size * (a.mean() - grand) ** 2 for a in arrs))
+    ss_within = float(sum(((a - a.mean()) ** 2).sum() for a in arrs))
+    df1 = k - 1
+    df2 = n_total - k
+    if df2 <= 0 or ss_within == 0.0:
+        return {"k": k, "F": None, "df1": df1, "df2": df2, "p": None,
+                "reason": "zero within-group variance or insufficient df"}
+    f = (ss_between / df1) / (ss_within / df2)
+    p = f_dist_sf(f, df1, df2)
+    return {"k": k, "F": f, "df1": df1, "df2": df2, "p": p, "reason": None}
+
+
+def kruskal_wallis(groups: list[list[float]]) -> dict:
+    """Kruskal-Wallis H test (rank-based, k >= 2 groups)."""
+    arrs = [np.array([float(v) for v in g if _is_finite(v)]) for g in groups]
+    arrs = [a for a in arrs if a.size > 0]
+    k = len(arrs)
+    if k < 2:
+        return {"k": k, "H": None, "df": None, "p": None, "reason": "need >=2 groups"}
+    all_vals = np.concatenate(arrs)
+    n = int(all_vals.size)
+    order = np.argsort(np.argsort(all_vals, kind="mergesort")) + 1  # ranks with ties averaged below
+    # Average ranks for ties.
+    ranks = np.empty(n, dtype=float)
+    idx = np.argsort(all_vals, kind="mergesort")
+    sorted_vals = all_vals[idx]
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and sorted_vals[j + 1] == sorted_vals[i]:
+            j += 1
+        avg = (i + 1 + j + 1) / 2.0
+        for m in range(i, j + 1):
+            ranks[idx[m]] = avg
+        i = j + 1
+    rank_sums = []
+    start = 0
+    for a in arrs:
+        rank_sums.append(float(ranks[start:start + a.size].sum()))
+        start += a.size
+    h = 12.0 / (n * (n + 1)) * sum(rs ** 2 / a.size for rs, a in zip(rank_sums, arrs)) - 3.0 * (n + 1)
+    df = k - 1
+    p = chi2_sf(h, df)
+    return {"k": k, "H": h, "df": df, "p": p, "reason": None}
+
+
+def normality_heuristic(x: list[float]) -> dict:
+    """Skewness / excess kurtosis and a documented, conservative normality flag.
+
+    This is a screening heuristic, not a formal Shapiro-Wilk test: a group is
+    flagged non-normal when |skewness| >= 2 or |excess kurtosis| >= 7, which is
+    permissive enough to avoid over-claiming non-normality for small samples.
+    """
+    a = np.array([float(v) for v in x if _is_finite(v)])
+    n = int(a.size)
+    if n < 3:
+        return {"n": n, "skewness": None, "excess_kurtosis": None,
+                "approximately_normal": None, "reason": "n<3"}
+    m = float(a.mean())
+    sd = float(a.std(ddof=1))
+    if sd == 0.0:
+        return {"n": n, "skewness": 0.0, "excess_kurtosis": 0.0,
+                "approximately_normal": False, "reason": "constant (zero variance)"}
+    skew = float(((a - m) ** 3).mean() / sd ** 3)
+    kurt = float(((a - m) ** 4).mean() / sd ** 4) - 3.0
+    approx_normal = bool(abs(skew) < 2.0 and abs(kurt) < 7.0)
+    return {"n": n, "skewness": skew, "excess_kurtosis": kurt,
+            "approximately_normal": approx_normal, "reason": None}
+
+
+def pairwise_significance(groups: dict, alpha: float = 0.05) -> dict:
+    """Compute a documented significance summary across >=2 named groups.
+
+    Groups is ``{name: [values]}``.  When exactly two groups are supplied a
+    Welch t-test is used; for three or more groups a one-way ANOVA is used when
+    every group is approximately normal, otherwise a Kruskal-Wallis H test.
+    Returns p-values and a label per pair (``ns``, ``*``, ``**``, ``***``) but
+    leaves the decision to the caller, which must state the method in the
+    caption.
+    """
+    names = [n for n, v in groups.items() if isinstance(v, list) and v]
+    arrays = {n: np.array([float(x) for x in groups[n] if _is_finite(x)]) for n in names}
+    arrays = {n: a for n, a in arrays.items() if a.size > 0}
+    names = list(arrays.keys())
+    if len(names) < 2:
+        return {"method": None, "test": None, "p": None, "pairs": [], "reason": "need >=2 groups"}
+
+    if len(names) == 2:
+        a, b = arrays[names[0]], arrays[names[1]]
+        res = welch_t_test(a.tolist(), b.tolist())
+        test = "Welch t-test"
+        pairs = [{"a": names[0], "b": names[1], "p": res["p"],
+                  "label": _sig_label(res["p"], alpha)}]
+        return {"method": "Welch t-test (two-sided, unequal variance)",
+                "test": test, "pairs": pairs, "reason": None}
+
+    normal = all(normality_heuristic(a.tolist()).get("approximately_normal") is not False
+                 for a in arrays.values())
+    if normal:
+        res = one_way_anova([arrays[n].tolist() for n in names])
+        test = "one-way ANOVA"
+        # omnibus p + pairwise Welch for labelling (documented, uncorrected).
+        base = res.get("p")
+    else:
+        res = kruskal_wallis([arrays[n].tolist() for n in names])
+        test = "Kruskal-Wallis"
+        base = res.get("p")
+    pairs = []
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            w = welch_t_test(arrays[names[i]].tolist(), arrays[names[j]].tolist())
+            pairs.append({"a": names[i], "b": names[j], "p": w["p"],
+                          "label": _sig_label(w["p"], alpha)})
+    return {"method": test, "test": test, "omnibus_p": base, "pairs": pairs,
+            "reason": None, "note": "pairwise labels use Welch t-test without "
+                                    "multiple-comparison correction; reported as-is."}
+
+
+def _sig_label(p, alpha=0.05):
+    if p is None:
+        return ""
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return "ns"
+
+
+# ---------------------------------------------------------------------------
+# Datetime helpers
+# ---------------------------------------------------------------------------
+
+def parse_datetime(value):
+    """Parse a scalar into an ordinal float or return None."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    s = str(value).strip()
+    if not s:
+        return None
+    import datetime as _dt
+    # Try ISO-like formats first.
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+                "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S.%f"):
+        try:
+            return _dt.datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            continue
+    # numeric fallback
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else None
+    except ValueError:
+        return None
+
+
+def is_datetime_like(values: list) -> bool:
+    """Return True when most non-null values parse as dates but not as numbers."""
+    vals = [v for v in values if v is not None and str(v).strip() != ""]
+    if not vals:
+        return False
+    numeric = sum(1 for v in vals if _is_finite(v))
+    if numeric / len(vals) > 0.9:
+        return False
+    import datetime as _dt
+    date_like = 0
+    for v in vals:
+        s = str(v).strip()
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
+            try:
+                _dt.datetime.strptime(s, fmt)
+                date_like += 1
+                break
+            except ValueError:
+                continue
+    return date_like / len(vals) > 0.9
 
 
 def ols_fit(x: list[float], y: list[float]) -> dict:

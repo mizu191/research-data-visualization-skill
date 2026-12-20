@@ -189,13 +189,42 @@ def _load_sqlite(path: str, spec: dict) -> dict:
         if table is None:
             if not tables:
                 return {"columns": [], "rows": [], "error": "no tables in database"}
-            table = tables[0]
+            table = _pick_data_table(cur, tables, spec)
         cur.execute(f'SELECT * FROM "{table}"')
         columns = [d[0] for d in cur.description]
         rows = [dict(zip(columns, r)) for r in cur.fetchall()]
         return {"columns": columns, "rows": rows, "origin": f"sqlite:{os.path.basename(path)}:{table}"}
     finally:
         conn.close()
+
+
+def _pick_data_table(cur, tables: list[str], spec: dict) -> str:
+    """Choose the most likely data table, not blindly tables[0].
+
+    Preference order: (1) a name matching the dataset name or containing
+    'data'/'obs'/'sample'; (2) the table with the most rows.
+    """
+    name_hint = str(_first(spec, "name", "table", "dataset") or "").lower()
+    row_counts = {}
+    for t in tables:
+        try:
+            row_counts[t] = cur.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+        except Exception:
+            row_counts[t] = 0
+    if name_hint:
+        for t in tables:
+            if t.lower() == name_hint or name_hint in t.lower() or t.lower() in name_hint:
+                return t
+    for keyword in ("data", "obs", "sample", "record", "measurement"):
+        for t in tables:
+            if keyword in t.lower() and row_counts.get(t, 0) > 0:
+                return t
+    # Largest non-empty table.
+    best = tables[0]
+    for t in tables:
+        if row_counts.get(t, 0) > row_counts.get(best, 0):
+            best = t
+    return best
 
 
 def _load_delimited(path: str, delim: str | None) -> dict:
@@ -269,11 +298,31 @@ def infer_types(columns: list[str], rows: list[dict],
         numeric = sum(1 for v in values if _is_finite_number(v))
         if values and numeric / len(values) >= 0.9:
             types[col] = "continuous"
+        elif _looks_datetime(values):
+            types[col] = "datetime"
         elif len(set(str(v) for v in values)) <= 0.5 * max(1, len(values)):
             types[col] = "categorical"
         else:
             types[col] = "string"
     return types
+
+
+def _looks_datetime(values: list) -> bool:
+    import datetime as _dt
+    if len(values) < 2:
+        return False
+    parsed = 0
+    for v in values:
+        s = str(v).strip()
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y%m%d"):
+            try:
+                _dt.datetime.strptime(s, fmt)
+                parsed += 1
+                break
+            except ValueError:
+                continue
+    return parsed / len(values) >= 0.9
 
 
 # ---------------------------------------------------------------------------
@@ -290,11 +339,14 @@ def clean_dataset(columns: list[str], rows: list[dict],
     explicitly true, and no value is silently imputed.
     """
     sentinel_by_col = {}
+    missing_marker_by_col = {}
     for col in columns:
         entry = dictionary.get(col, {})
-        sent = _as_list(_first(entry, "sentinels", "sentinel", "missing_values",
-                               "missing", default=[]))
+        sent = _as_list(entry.get("sentinels") or entry.get("sentinel") or [])
+        miss = _as_list(entry.get("missing_values") or entry.get("missing") or [])
         sentinel_by_col[col] = {str(s).strip().lower() for s in sent if s is not None}
+        missing_marker_by_col[col] = {str(m).strip().lower() for m in miss
+                                      if m is not None}
 
     seen_rows = set()
     duplicate_count = 0
@@ -311,19 +363,17 @@ def clean_dataset(columns: list[str], rows: list[dict],
             seen_rows.add(key)
 
         clean_row = {}
-        row_dropped = False
         for col in columns:
             val = row.get(col)
             if _is_missing(val):
                 clean_row[col] = None
                 continue
             sval = str(val).strip()
-            if sval.lower() in sentinel_by_col[col]:
+            if sval.lower() in missing_marker_by_col[col] or \
+                    _match_sentinel(val, sentinel_by_col[col]):
                 clean_row[col] = None
                 continue
             clean_row[col] = val
-        if row_dropped:
-            continue
         kept.append({"row_index": i, "values": clean_row})
 
     missing_counts = {c: 0 for c in columns}
@@ -343,10 +393,85 @@ def clean_dataset(columns: list[str], rows: list[dict],
         "missing_markers": sorted(DEFAULT_MISSING_MARKERS),
         "sentinels": {c: sorted(sentinel_by_col[c]) for c in columns
                       if sentinel_by_col[c]},
+        "declared_missing_values": {c: sorted(missing_marker_by_col[c])
+                                    for c in columns if missing_marker_by_col[c]},
     }
     clean_rows = [item["values"] for item in kept]
     return {"columns": columns, "rows": clean_rows, "quality": quality,
             "lineage": [{"row_index": item["row_index"]} for item in kept]}
+
+
+def _match_sentinel(val, sentinel_set: set) -> bool:
+    """Match a value against a sentinel set by string (case-insensitive) and,
+    when both parse as numbers, by numeric equality (so ``-999`` catches
+    ``-999.0``)."""
+    if not sentinel_set:
+        return False
+    s = str(val).strip()
+    if s.lower() in sentinel_set:
+        return True
+    try:
+        fv = float(s)
+    except ValueError:
+        return False
+    for sv in sentinel_set:
+        try:
+            fs = float(sv)
+        except ValueError:
+            continue
+        if fv == fs:
+            return True
+    return False
+
+
+def aggregate_technical_replicates(rows: list[dict], unit_col: str,
+                                   value_cols: list[str],
+                                   group_cols: list[str] | None = None) -> dict:
+    """Average technical replicates within an experimental unit.
+
+    Long-format data often has several rows per ``unit_col`` (the independent
+    experimental unit) measuring the same ``value_cols``.  For a correct
+    SD/SEM those technical repeats must be averaged before treating each unit
+    as one observation.  This function returns unit-level rows plus a record of
+    how many technical replicates were collapsed, so the aggregation is
+    traceable rather than silent.
+    """
+    group_cols = [c for c in (group_cols or []) if c]
+    key_cols = [unit_col] + [c for c in group_cols if c != unit_col]
+    buckets: dict[tuple, dict] = {}
+    for r in rows:
+        key = tuple(str(r.get(c)) for c in key_cols)
+        bucket = buckets.setdefault(key, {"n": 0, "sums": {c: 0.0 for c in value_cols},
+                                          "row": {}})
+        bucket["n"] += 1
+        for c in value_cols:
+            v = r.get(c)
+            if v is None:
+                continue
+            try:
+                bucket["sums"][c] += float(v)
+            except (TypeError, ValueError):
+                continue
+        # Keep first-seen values for categorical/non-aggregated columns.
+        if not bucket["row"]:
+            bucket["row"] = {c: r.get(c) for c in r.keys() if c not in value_cols}
+    out_rows = []
+    agg_report = []
+    for key, b in buckets.items():
+        n = b["n"]
+        merged = dict(b["row"])
+        for c in value_cols:
+            merged[c] = b["sums"][c] / n if n else None
+        merged[unit_col] = key[0]
+        out_rows.append(merged)
+        if n > 1:
+            agg_report.append({"unit": key[0], "technical_replicates": n})
+    n_reduced = sum(1 for b in buckets.values() if b["n"] > 1)
+    return {"rows": out_rows, "n_units": len(out_rows),
+            "n_collapsed_units": n_reduced,
+            "collapsed": agg_report,
+            "unit_col": unit_col,
+            "value_cols": value_cols}
 
 
 def write_tsv(path: str, columns: list[str], rows: list[dict]) -> None:

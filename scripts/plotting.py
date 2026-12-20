@@ -22,6 +22,7 @@ from vizkit import (
     sample_stats, pearson_r, ols_fit, confidence_band, _is_finite,
     apply_theme, mm_to_inch, base_font_size_for, height_for_categories,
     resolve_font, find_cjk_font_for_labels, sha256_text, stable_seed,
+    parse_datetime, pairwise_significance, normality_heuristic,
 )
 
 # ---------------------------------------------------------------------------
@@ -74,7 +75,11 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
             rejected.append("pie: angle encoding avoided")
 
     elif purpose in ("correlation", "relationship", "association", "scatter"):
-        if x_type == "continuous" and y_type == "continuous":
+        if x_type == "datetime" and y_type == "continuous":
+            chart_type = "line_series"
+            reason = "temporal x -> line series, sorted by time"
+            rejected.append("bar: time series as grouped bars obscures the trend")
+        elif x_type == "continuous" and y_type == "continuous":
             chart_type = "scatter_with_fit"
             reason = "continuous-vs-continuous relationship -> scatter with optional fit"
             rejected.append("line: unordered observations must not be connected")
@@ -83,7 +88,8 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
             chart_type = "category_count"
             reason = "correlation request without two continuous variables"
 
-    elif purpose in ("trend", "time", "time_series", "series"):
+    elif purpose in ("trend", "time", "time_series", "series") or \
+            (x_type == "datetime" and y_type == "continuous"):
         chart_type = "line_series"
         reason = "ordered/temporal x -> line series, sorted by the ordering variable"
         rejected.append("bar: time series as grouped bars obscures the trend")
@@ -156,7 +162,13 @@ def _label_and_unit(dictionary: dict, col: str, explicit_label: str | None,
 
 
 def _axis_label(label: str, unit: str | None) -> str:
-    return f"{label} ({unit})" if unit else label
+    label = (label or "").strip()
+    unit = (unit or "").strip()
+    if not label:
+        return ""
+    if unit and not label.endswith(f"({unit})"):
+        return f"{label} ({unit})"
+    return label
 
 
 def _jitter(x: np.ndarray, seed: int = 0) -> np.ndarray:
@@ -389,6 +401,13 @@ def build_bar_with_error_points(fig_spec: dict):
             ax.tick_params(axis="x", rotation=45)
         ax.set_ylabel(ylabel)
         ax.set_xlabel(xlabel)
+        sig_info = None
+        if fig_spec.get("significance"):
+            ymax = max((st["mean"] + (st[err_key] or 0.0)) for st in stats.values()) if stats else 0.0
+            sig_info = _draw_significance_brackets(ax, fig_spec, series, categories,
+                                                   cat_positions, ymax, "#333333")
+            if sig_info:
+                ax.set_ylim(top=max(ax.get_ylim()[1], ymax * 1.25))
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if n_series > 1:
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
@@ -396,7 +415,10 @@ def build_bar_with_error_points(fig_spec: dict):
     err_desc = {"sd": "standard deviation (SD)", "se": "standard error of the mean (SEM)",
                 "ci95": "95% confidence interval of the mean"}[err_kind]
     caption = _comparison_caption(fig_spec, stats, f"mean bar + {err_desc}")
+    if sig_info:
+        caption += (" " + (sig_info.get("method_note") or "significance markers shown") + ".")
     return fig, {"stats": stats, "caption": caption,
+                 "significance": sig_info,
                  "error_bar": err_kind,
                  "chart_family": "bar_with_error_points",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
@@ -476,6 +498,14 @@ def build_boxplot_points(fig_spec: dict):
             ax.tick_params(axis="x", rotation=45)
         ax.set_ylabel(ylabel)
         ax.set_xlabel(xlabel)
+        sig_info = None
+        if fig_spec.get("significance"):
+            all_vals = [v for gvals in series.values() for vals in gvals.values() for v in vals]
+            ymax = max(all_vals) if all_vals else 0.0
+            sig_info = _draw_significance_brackets(ax, fig_spec, series, categories,
+                                                   cat_positions, ymax, "#333333")
+            if sig_info:
+                ax.set_ylim(top=max(ax.get_ylim()[1], ymax * 1.25))
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if gvals != [None]:
             handles = [Patch(facecolor=color_of[g], alpha=0.55, edgecolor=color_of[g],
@@ -484,7 +514,10 @@ def build_boxplot_points(fig_spec: dict):
                       loc="best")
 
     caption = _comparison_caption(fig_spec, stats, "boxplot (median, IQR, whiskers) + raw points")
-    return fig, {"stats": stats, "caption": caption, "chart_family": "boxplot_points",
+    if sig_info:
+        caption += (" " + (sig_info.get("method_note") or "significance markers shown") + ".")
+    return fig, {"stats": stats, "caption": caption,
+                 "significance": sig_info, "chart_family": "boxplot_points",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
 
 
@@ -502,9 +535,72 @@ def _comparison_caption(fig_spec, stats, family_desc):
         err_desc = {"sd": "SD", "se": "SEM", "ci95": "95% CI"}[err]
         parts.append(f"Error bars: {err_desc}.")
     if fig_spec.get("significance"):
-        parts.append("Significance markers are copied from the provided results; "
-                     "no test was computed by this pipeline.")
+        parts.append("Pairwise significance, where computable, is marked on the chart; "
+                     "the exact test, p-values and any correction are recorded in the "
+                     "analysis file.")
     return " ".join(parts)
+
+
+def _comparison_significance(fig_spec: dict, series: dict, categories: list) -> dict | None:
+    """Resolve significance for a comparison figure.
+
+    - A provided dict/list is passed through untouched (``provided=True``).
+    - ``significance: true`` (or ``"auto"``) computes pairwise tests across the
+      x-axis categories and returns the documented result (``provided=False``).
+    """
+    sig = fig_spec.get("significance")
+    if not sig:
+        return None
+    if isinstance(sig, (dict, list)):
+        return {"provided": True, "data": sig}
+    # Compute across categories, pooling group values when a group channel exists.
+    cat_values = {c: [] for c in categories}
+    for gvals in series.values():
+        for c, vals in gvals.items():
+            cat_values.setdefault(c, []).extend(vals)
+    groups = {c: v for c, v in cat_values.items() if v}
+    if len(groups) < 2:
+        return None
+    return {"provided": False, "result": pairwise_significance(groups)}
+
+
+def _draw_significance_brackets(ax, fig_spec, series, categories, cat_positions,
+                                ymax, color):
+    """Draw significance brackets + labels above the plotted data."""
+    info = _comparison_significance(fig_spec, series, categories)
+    if not info:
+        return info
+    pairs = []
+    method_note = ""
+    if info["provided"]:
+        data = info["data"]
+        if isinstance(data, dict):
+            pairs = data.get("pairs") or []
+            method_note = str(data.get("method") or "provided significance")
+        elif isinstance(data, list):
+            pairs = data
+    else:
+        pairs = info["result"].get("pairs") or []
+        method_note = info["result"].get("method") or "computed"
+    n = len(pairs)
+    top = ymax
+    step = max(1.0, (ymax * 0.06)) if ymax > 0 else 1.0
+    for i, p in enumerate(pairs):
+        a = str(p.get("a"))
+        b = str(p.get("b"))
+        label = str(p.get("label") or p.get("p_label") or "")
+        if a not in cat_positions or b not in cat_positions:
+            continue
+        if not label:
+            continue  # a pair that could not be tested (e.g. n=1) is not drawn
+        x1, x2 = cat_positions[a], cat_positions[b]
+        y = top + step * (i + 1)
+        ax.plot([x1, x1, x2, x2], [y - step * 0.3, y, y, y - step * 0.3],
+                color=color, lw=0.7)
+        ax.text((x1 + x2) / 2.0, y, label,
+                ha="center", va="bottom", fontsize=7)
+    info["method_note"] = method_note
+    return info
 
 
 def _layout_notes(n_categories, horizontal, width, height):
@@ -741,10 +837,12 @@ def build_correlation_heatmap(fig_spec: dict):
 # ---------------------------------------------------------------------------
 
 def build_line_series(fig_spec: dict):
+    import matplotlib.dates as _mdates
     rows = fig_spec["data"]
     x_col = fig_spec["x_col"]
     y_col = fig_spec["y_col"]
     group_col = fig_spec.get("group_col")
+    x_is_datetime = fig_spec.get("col_types", {}).get(x_col) == "datetime"
 
     pts = []
     for r in rows:
@@ -752,11 +850,28 @@ def build_line_series(fig_spec: dict):
         if xv is None or yv is None:
             continue
         try:
-            xf, yf = float(xv), float(yv)
+            yf = float(yv)
         except (TypeError, ValueError):
             continue
-        if math.isfinite(xf) and math.isfinite(yf):
-            pts.append((xf, yf, str(r.get(group_col)) if group_col else None))
+        if not math.isfinite(yf):
+            continue
+        if x_is_datetime:
+            epoch = parse_datetime(xv)
+            if epoch is None:
+                continue
+            # matplotlib dates are days since 0001-01-01, not epoch seconds.
+            import datetime as _dtm
+            xf = _mdates.date2num(_dtm.datetime.fromtimestamp(epoch))
+            x_iso = str(xv)
+        else:
+            try:
+                xf = float(xv)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(xf):
+                continue
+            x_iso = None
+        pts.append((xf, yf, str(r.get(group_col)) if group_col else None, x_iso))
 
     if not pts:
         return None, {"error": "no finite x/y values for line series"}
@@ -774,7 +889,7 @@ def build_line_series(fig_spec: dict):
     ylabel = _axis_label(fig_spec.get("y_label", str(y_col)), fig_spec.get("y_unit"))
 
     groups = {}
-    for (xf, yf, g) in pts:
+    for (xf, yf, g, _iso) in pts:
         groups.setdefault(g, []).append((xf, yf))
     gvals = sorted(set(k for k in groups.keys() if k is not None))
     if group_col and gvals:
@@ -792,25 +907,57 @@ def build_line_series(fig_spec: dict):
             gy = [p[1] for p in gpts]
             ax.scatter(gx, gy, s=12, alpha=0.7, color=colors[g], zorder=3,
                        edgecolors="white", linewidths=0.3, label=(g if g else None))
-            # mean trend per unique x (keeps raw points visible)
             uniq = {}
             for x, y in gpts:
                 uniq.setdefault(x, []).append(y)
             ux = sorted(uniq.keys())
             uy = [float(np.mean(uniq[x])) for x in ux]
             ax.plot(ux, uy, color=colors[g], lw=1.2, zorder=2)
+        if x_is_datetime:
+            _format_datetime_axis(ax, pts, width)
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if gvals != [None]:
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
 
-    stats = {"n_points": len(pts), "x_min": pts[0][0], "x_max": pts[-1][0]}
+    stats = {"n_points": len(pts), "x_min": pts[0][0], "x_max": pts[-1][0],
+             "x_is_datetime": x_is_datetime}
+    if x_is_datetime:
+        stats["x_min_iso"] = pts[0][3]
+        stats["x_max_iso"] = pts[-1][3]
     caption = (f"{fig_spec.get('figure_id', '')} line series of {ylabel} versus {xlabel}, "
                f"points sorted by {x_col}; repeated x values are shown as their mean trend "
                f"with the raw points retained (n = {len(pts)}).")
     return fig, {"stats": stats, "caption": caption, "chart_family": "line_series",
                  "layout_adjustment": []}
+
+
+def _format_datetime_axis(ax, pts, width_mm):
+    """Format a datetime x-axis (values already in matplotlib date units)."""
+    import matplotlib.dates as mdates
+    xs = [p[0] for p in pts]
+    lo, hi = min(xs), max(xs)
+    span_days = hi - lo  # date units are days since 0001-01-01
+    # Thin ticks by canvas width: roughly one tick per 22 mm.
+    n_ticks = max(2, int(width_mm / 22.0))
+    if span_days <= 2:
+        loc = mdates.HourLocator(interval=max(1, int(np.ceil(span_days * 24 / n_ticks))))
+        fmt = mdates.DateFormatter("%m-%d %H:%M")
+    elif span_days <= 60:
+        loc = mdates.DayLocator(interval=max(1, int(np.ceil(span_days / n_ticks))))
+        fmt = mdates.DateFormatter("%m-%d")
+    elif span_days <= 730:
+        loc = mdates.MonthLocator(interval=max(1, int(np.ceil(span_days / 30 / n_ticks))))
+        fmt = mdates.DateFormatter("%Y-%m")
+    else:
+        loc = mdates.YearLocator()
+        fmt = mdates.DateFormatter("%Y")
+    ax.xaxis.set_major_locator(loc)
+    ax.xaxis.set_major_formatter(fmt)
+    for lbl in ax.get_xticklabels():
+        lbl.set_rotation(45 if span_days <= 60 else 0)
+        lbl.set_ha("right")
 
 
 # ---------------------------------------------------------------------------

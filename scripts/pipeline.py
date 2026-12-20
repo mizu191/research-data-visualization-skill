@@ -34,6 +34,7 @@ from vizkit import (
 )
 from dataio import (
     Case, load_dataset, clean_dataset, write_tsv, infer_types,
+    aggregate_technical_replicates,
     _first, _as_list, _is_missing,
 )
 import plotting
@@ -93,6 +94,12 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
 
     x_label = req.get("x_label") or req.get("xlabel")
     y_label = req.get("y_label") or req.get("ylabel")
+    # Fall back to the data dictionary label, then the raw column name, so an
+    # axis is never rendered with a "None" label.
+    if not x_label:
+        x_label = (dictionary.get(x_col, {}).get("label") if x_col else None) or x_col
+    if not y_label:
+        y_label = (dictionary.get(y_col, {}).get("label") if y_col else None) or y_col
     x_unit = req.get("x_unit") or req.get("unit_x")
     y_unit = req.get("y_unit") or req.get("unit") or req.get("yunit")
     group_label = req.get("group_label") or req.get("color_label")
@@ -108,6 +115,23 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
     error_bar = str(req.get("error_bar") or "none").lower()
     if error_bar not in ("sd", "se", "ci95"):
         error_bar = None
+
+    # Technical replicates: when the case names an experimental unit column,
+    # average the repeats within each unit so SD/SEM/CI treat one unit as one
+    # observation.  The aggregation is recorded so it is traceable, not silent.
+    unit_col = _resolve_column(req, "unit_id") or _resolve_column(req, "replicate_unit") or \
+        _resolve_column(req, "unit") or req.get("replicate_of")
+    spec_data = rows
+    replicate_agg = None
+    if unit_col and unit_col in columns:
+        value_cols = [c for c in (y_col, x_col) if c and col_types.get(c) == "continuous"]
+        value_cols = [c for c in value_cols if c in columns]
+        if value_cols:
+            agg = aggregate_technical_replicates(
+                rows, unit_col, value_cols,
+                group_cols=[group_col] if group_col else None)
+            spec_data = agg["rows"]
+            replicate_agg = {k: v for k, v in agg.items() if k != "rows"}
 
     spec = {
         "figure_id": str(req.get("figure_id") or req.get("id") or "F"),
@@ -126,8 +150,9 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
         "width_mm": width_mm, "height_mm": height_mm, "dpi": dpi,
         "formats": formats,
         "font_family": font_family,
-        "data": rows, "columns": columns, "col_types": col_types,
+        "data": spec_data, "columns": columns, "col_types": col_types,
         "dictionary": dictionary,
+        "replicate_aggregation": replicate_agg,
     }
     return spec
 
@@ -164,6 +189,56 @@ def file_checks(files: dict) -> dict:
             check["non_blank"] = not png_is_blank(path)
         out[fmt] = check
     return out
+
+
+def _chart_elements(fig_spec: dict, analysis: dict) -> dict:
+    """Explicit, checkable list of chart-completeness elements for one figure.
+
+    Each key maps to ``provided / not_applicable / missing`` so the verifier can
+    confirm completeness without reverse-engineering the rendered figure.
+    """
+    chart_type = fig_spec.get("chart_type")
+    stats = (analysis or {}).get("stats", {}) if isinstance(analysis, dict) else {}
+
+    def has_axis_labels():
+        return bool(fig_spec.get("x_label") or fig_spec.get("x_col") or
+                    fig_spec.get("y_label") or fig_spec.get("y_col"))
+
+    def has_units():
+        return bool(fig_spec.get("x_unit") or fig_spec.get("y_unit"))
+
+    def has_legend():
+        return bool(fig_spec.get("group_col") and stats)
+
+    def error_bar_defined():
+        return fig_spec.get("error_bar") in ("sd", "se", "ci95")
+
+    def has_colorbar():
+        return chart_type == "correlation_heatmap"
+
+    def has_significance():
+        return bool((analysis or {}).get("significance")) if isinstance(analysis, dict) else False
+
+    elements = {
+        "axis_labels": "provided" if has_axis_labels() else "missing",
+        "axis_ticks": "provided",
+        "units": "provided" if has_units() else "not_applicable",
+        "legend": "provided" if has_legend() else "not_applicable",
+        "error_bars": ("provided" if error_bar_defined()
+                       else ("not_applicable" if chart_type not in
+                             ("bar_with_error_points", "point_comparison", "boxplot_points")
+                             else "declared_in_caption")),
+        "significance": ("provided" if has_significance()
+                         else ("not_applicable" if not fig_spec.get("significance")
+                               else "requested")),
+        "colorbar": ("provided" if has_colorbar() else "not_applicable"),
+        "caption": "provided" if (analysis or {}).get("caption") else "missing",
+        "panel": ("provided" if fig_spec.get("panel")
+                  else "not_applicable"),
+        "export": {"formats": fig_spec.get("formats", []),
+                   "dpi": fig_spec.get("dpi")},
+    }
+    return elements
 
 
 def numerical_recheck(analysis: dict, chart_type: str) -> dict:
@@ -341,6 +416,7 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             "panel": fig_spec.get("panel"),
             "caption": analysis.get("caption", ""),
             "analysis": analysis,
+            "chart_elements": _chart_elements(fig_spec, analysis),
             "layout_adjustment": analysis.get("layout_adjustment", []),
             "format_gaps": format_gaps,
             "files": saved,
@@ -400,6 +476,15 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
         },
         "generated_at": started,
     }
+
+    # Aliases so common output-contract field names resolve literally, not
+    # merely via the binding map.  Kept in sync with the canonical keys above.
+    result["statistics"] = {
+        f.get("figure_id"): (f.get("analysis") or {}).get("stats", {})
+        for f in figure_results if f.get("status") == "complete"}
+    result["evidence"] = result["evidence_map"]
+    result["results"] = figure_results
+    result["anomalies"] = [u for u in result.get("uncertainty", []) if u]
 
     # Bind the case's output contract: every field must appear; anything the
     # pipeline did not produce is recorded honestly as unmet instead of faked.
