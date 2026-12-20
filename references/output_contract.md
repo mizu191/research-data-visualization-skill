@@ -9,7 +9,7 @@ shape so the harness and the verifier agree on what "complete" means.
 | --- | --- | --- |
 | `case_id` | string | copied from `case.json`; never invented |
 | `title` | string | case title |
-| `status` | object | `{overall, figures_complete, figures_total, unmet[], notes[]}` |
+| `status` | object or contract-declared string | `{overall, figures_complete, figures_total, unmet[], notes[]}`; when a string is declared, details move to `status_detail` |
 | `summary` | string | one-paragraph honest summary of figures + cleaning |
 | `figures` | list | one record per figure request |
 | `data_to_visual_map` | list | source column → visual channel per figure |
@@ -20,7 +20,7 @@ shape so the harness and the verifier agree on what "complete" means.
 | `change_records` | list | audit trail |
 | `sources` | object | input paths and dataset origin |
 | `output_contract` | object | declared contract + per-field binding |
-| `generated_at` | string | ISO-8601 UTC (the only field allowed to vary) |
+| `generated_at` | string | ISO-8601 UTC; run timestamps and absolute paths may vary |
 
 ## status
 

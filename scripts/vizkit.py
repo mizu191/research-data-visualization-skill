@@ -157,10 +157,20 @@ def resolve_font(sample_text: str) -> tuple[str | None, str | None]:
     """
     if not needs_cjk(sample_text):
         return "DejaVu Sans", None
-    available = _available_fonts()
+    try:
+        entries = [f for f in fm.fontManager.ttflist if f.name in _CJK_FONT_CANDIDATES]
+    except Exception:
+        entries = []
+    # Prefer a genuine regular face.  A family name alone is insufficient:
+    # some systems expose only a Thin (100) Noto face, and requesting "normal"
+    # then produces findfont warnings and inconsistent glyph widths.
     for name in _CJK_FONT_CANDIDATES:
-        if name in available:
+        if any(f.name == name and f.style == "normal" and
+               (f.weight == 400 or f.weight == "normal") for f in entries):
             return name, None
+    for name in _CJK_FONT_CANDIDATES:
+        if any(f.name == name for f in entries):
+            return name, f"CJK font {name} has no regular (400) face; using available face"
     return None, "no CJK font available; CJK labels may render as boxes"
 
 
@@ -272,22 +282,31 @@ def sample_stats(values: list[float]) -> dict:
     se = sd / math.sqrt(n) if (sd is not None and n >= 2) else None
     ci95 = None
     if se is not None:
-        # t(0.975, n-1) approximation is fine for n>=2 and documented as such.
+        # Exact t quantile (numerically inverted), including non-integer df.
         t = _t975(n - 1)
         ci95 = float(se * t)
     return {"n": n, "mean": m, "sd": sd, "se": se, "ci95": ci95}
 
 
-def _t975(df: int) -> float:
-    """Two-sided 95% t critical value; exact table up to 30 then 1.96 fallback."""
-    table = {
-        1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
-        7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179,
-        13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101,
-        19: 2.093, 20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064,
-        25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
-    }
-    return table.get(df, 1.96)
+def _t975(df: float) -> float:
+    """Student-t 0.975 quantile by numerical inversion of its exact CDF.
+
+    This avoids the former silent switch to 1.96 for df>30, which understated
+    the claimed 95% interval (for example, df=49 requires 2.009575...).
+    """
+    df = float(df)
+    if not math.isfinite(df) or df <= 0:
+        return float("nan")
+    lo, hi = 0.0, 2.0
+    while _two_tailed_t_p(hi, df) > 0.05 and hi < 1e6:
+        hi *= 2.0
+    for _ in range(90):
+        mid = (lo + hi) / 2.0
+        if _two_tailed_t_p(mid, df) > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
 
 
 def pearson_r(x: list[float], y: list[float]) -> dict:
@@ -468,8 +487,31 @@ def one_way_anova(groups: list[list[float]]) -> dict:
     return {"k": k, "F": f, "df1": df1, "df2": df2, "p": p, "reason": None}
 
 
+def _average_ranks(values: np.ndarray) -> tuple[np.ndarray, float]:
+    """Midranks and the tie sum ``sum(t^3-t)`` used by rank tests."""
+    values = np.asarray(values, dtype=float)
+    n = int(values.size)
+    ranks = np.empty(n, dtype=float)
+    idx = np.argsort(values, kind="mergesort")
+    sorted_vals = values[idx]
+    tie_sum = 0.0
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and sorted_vals[j + 1] == sorted_vals[i]:
+            j += 1
+        avg = (i + j + 2) / 2.0
+        for m in range(i, j + 1):
+            ranks[idx[m]] = avg
+        t = j - i + 1
+        if t > 1:
+            tie_sum += t ** 3 - t
+        i = j + 1
+    return ranks, tie_sum
+
+
 def kruskal_wallis(groups: list[list[float]]) -> dict:
-    """Kruskal-Wallis H test (rank-based, k >= 2 groups)."""
+    """Kruskal-Wallis H test with the standard correction for tied ranks."""
     arrs = [np.array([float(v) for v in g if _is_finite(v)]) for g in groups]
     arrs = [a for a in arrs if a.size > 0]
     k = len(arrs)
@@ -477,29 +519,69 @@ def kruskal_wallis(groups: list[list[float]]) -> dict:
         return {"k": k, "H": None, "df": None, "p": None, "reason": "need >=2 groups"}
     all_vals = np.concatenate(arrs)
     n = int(all_vals.size)
-    order = np.argsort(np.argsort(all_vals, kind="mergesort")) + 1  # ranks with ties averaged below
-    # Average ranks for ties.
-    ranks = np.empty(n, dtype=float)
-    idx = np.argsort(all_vals, kind="mergesort")
-    sorted_vals = all_vals[idx]
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and sorted_vals[j + 1] == sorted_vals[i]:
-            j += 1
-        avg = (i + 1 + j + 1) / 2.0
-        for m in range(i, j + 1):
-            ranks[idx[m]] = avg
-        i = j + 1
+    ranks, tie_sum = _average_ranks(all_vals)
     rank_sums = []
     start = 0
     for a in arrs:
         rank_sums.append(float(ranks[start:start + a.size].sum()))
         start += a.size
-    h = 12.0 / (n * (n + 1)) * sum(rs ** 2 / a.size for rs, a in zip(rank_sums, arrs)) - 3.0 * (n + 1)
+    h_raw = 12.0 / (n * (n + 1)) * sum(
+        rs ** 2 / a.size for rs, a in zip(rank_sums, arrs)) - 3.0 * (n + 1)
+    correction = 1.0 - tie_sum / (n ** 3 - n) if n > 1 else 0.0
+    if correction <= 0.0:
+        return {"k": k, "H": None, "df": k - 1, "p": 1.0,
+                "tie_correction": correction, "reason": "all observations are tied"}
+    h = h_raw / correction
     df = k - 1
     p = chi2_sf(h, df)
-    return {"k": k, "H": h, "df": df, "p": p, "reason": None}
+    return {"k": k, "H": h, "H_uncorrected": h_raw, "df": df, "p": p,
+            "tie_correction": correction, "reason": None}
+
+
+def mann_whitney_u(a: list[float], b: list[float]) -> dict:
+    """Two-sided Mann-Whitney U, normal approximation with tie/continuity correction.
+
+    Used as a rank-based post-hoc companion to Kruskal-Wallis.  The asymptotic
+    approximation is explicit in the returned method metadata; no exact-test
+    claim is made for small samples.
+    """
+    xa = np.array([float(v) for v in a if _is_finite(v)])
+    xb = np.array([float(v) for v in b if _is_finite(v)])
+    n1, n2 = int(xa.size), int(xb.size)
+    if n1 < 1 or n2 < 1:
+        return {"n1": n1, "n2": n2, "U": None, "z": None, "p": None,
+                "reason": "need >=1 observation per group"}
+    pooled = np.concatenate([xa, xb])
+    n = n1 + n2
+    ranks, tie_sum = _average_ranks(pooled)
+    r1 = float(ranks[:n1].sum())
+    u1 = r1 - n1 * (n1 + 1) / 2.0
+    u2 = n1 * n2 - u1
+    u = max(u1, u2)
+    mu = n1 * n2 / 2.0
+    var = n1 * n2 / 12.0 * ((n + 1) - tie_sum / (n * (n - 1)))
+    if var <= 0.0:
+        return {"n1": n1, "n2": n2, "U": u, "z": None, "p": 1.0,
+                "reason": "all observations are tied"}
+    z = max(0.0, (u - mu - 0.5) / math.sqrt(var))
+    p = math.erfc(z / math.sqrt(2.0))
+    return {"n1": n1, "n2": n2, "U": u, "z": z, "p": min(1.0, p),
+            "reason": None, "method": "normal approximation with tie and continuity correction"}
+
+
+def _holm_adjust(pairs: list[dict]) -> None:
+    """Add Holm-adjusted p-values in place, leaving untestable pairs as null."""
+    valid = [(i, p["p"]) for i, p in enumerate(pairs) if p.get("p") is not None]
+    valid.sort(key=lambda item: item[1])
+    m = len(valid)
+    running = 0.0
+    for rank, (idx, p) in enumerate(valid):
+        adjusted = min(1.0, (m - rank) * p)
+        running = max(running, adjusted)
+        pairs[idx]["p_adjusted"] = running
+    for p in pairs:
+        if p.get("p") is None:
+            p["p_adjusted"] = None
 
 
 def normality_heuristic(x: list[float]) -> dict:
@@ -546,44 +628,53 @@ def pairwise_significance(groups: dict, alpha: float = 0.05) -> dict:
     if len(names) == 2:
         a, b = arrays[names[0]], arrays[names[1]]
         res = welch_t_test(a.tolist(), b.tolist())
-        test = "Welch t-test"
-        pairs = [{"a": names[0], "b": names[1], "p": res["p"],
-                  "label": _sig_label(res["p"], alpha)}]
+        pair = {"a": names[0], "b": names[1], **res}
+        pair["p_adjusted"] = res["p"]
+        pair["label"] = _sig_label(res["p"], alpha)
         return {"method": "Welch t-test (two-sided, unequal variance)",
-                "test": test, "pairs": pairs, "reason": None}
+                "test": "Welch t-test", "pairs": [pair],
+                "omnibus": res, "reason": res.get("reason")}
 
     normal = all(normality_heuristic(a.tolist()).get("approximately_normal") is not False
                  for a in arrays.values())
     if normal:
         res = one_way_anova([arrays[n].tolist() for n in names])
         test = "one-way ANOVA"
-        # omnibus p + pairwise Welch for labelling (documented, uncorrected).
+        pairwise_test = welch_t_test
+        pairwise_name = "Welch t-tests"
         base = res.get("p")
     else:
         res = kruskal_wallis([arrays[n].tolist() for n in names])
         test = "Kruskal-Wallis"
+        pairwise_test = mann_whitney_u
+        pairwise_name = "Mann-Whitney U tests"
         base = res.get("p")
     pairs = []
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
-            w = welch_t_test(arrays[names[i]].tolist(), arrays[names[j]].tolist())
-            pairs.append({"a": names[i], "b": names[j], "p": w["p"],
-                          "label": _sig_label(w["p"], alpha)})
-    return {"method": test, "test": test, "omnibus_p": base, "pairs": pairs,
-            "reason": None, "note": "pairwise labels use Welch t-test without "
-                                    "multiple-comparison correction; reported as-is."}
+            stat = pairwise_test(arrays[names[i]].tolist(), arrays[names[j]].tolist())
+            pairs.append({"a": names[i], "b": names[j], **stat})
+    _holm_adjust(pairs)
+    for p in pairs:
+        p["label"] = _sig_label(p.get("p_adjusted"), alpha)
+    method = (f"{test} omnibus; pairwise {pairwise_name} with Holm correction")
+    return {"method": method, "test": test, "omnibus_p": base, "omnibus": res,
+            "pairs": pairs, "reason": res.get("reason"),
+            "multiple_comparison_correction": "Holm",
+            "note": "stars use Holm-adjusted pairwise p-values; untestable pairs "
+                    "retain a null p-value and an explicit reason"}
 
 
 def _sig_label(p, alpha=0.05):
     if p is None:
         return ""
+    if p >= alpha:
+        return "ns"
     if p < 0.001:
         return "***"
     if p < 0.01:
         return "**"
-    if p < 0.05:
-        return "*"
-    return "ns"
+    return "*"
 
 
 # ---------------------------------------------------------------------------
@@ -602,7 +693,7 @@ def parse_datetime(value):
     import datetime as _dt
     # Try ISO-like formats first.
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
-                "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S.%f"):
+                "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S.%f", "%Y%m%d"):
         try:
             return _dt.datetime.strptime(s, fmt).timestamp()
         except ValueError:
@@ -669,6 +760,12 @@ def confidence_band(x: list[float], y: list[float], fit: dict, n_points: int = 1
     ax = np.array([p[0] for p in pairs])
     ay = np.array([p[1] for p in pairs])
     n = ax.size
+    if n <= 2:
+        # The residual degrees of freedom are zero, so a 95% mean-confidence
+        # band is undefined.  A two-point fit may still be drawn, but it must
+        # not be presented as a zero-width confidence interval.
+        return {"xs": [], "mean": [], "lower": [], "upper": [],
+                "reason": "95% confidence band undefined for n<=2"}
     slope = fit["slope"]
     intercept = fit["intercept"]
     x0 = float(np.min(ax))
@@ -677,8 +774,8 @@ def confidence_band(x: list[float], y: list[float], fit: dict, n_points: int = 1
     xbar = float(np.mean(ax))
     sxx = float(np.sum((ax - xbar) ** 2))
     yhat = slope * ax + intercept
-    mse = float(np.sum((ay - yhat) ** 2) / (n - 2)) if n > 2 else 0.0
-    t = _t975(n - 2) if n > 2 else 1.96
+    mse = float(np.sum((ay - yhat) ** 2) / (n - 2))
+    t = _t975(n - 2)
     se_mean = np.sqrt(mse * (1.0 / n + (grid - xbar) ** 2 / sxx))
     band = t * se_mean
     mean_line = slope * grid + intercept

@@ -10,23 +10,31 @@ every number.  All tests are two-sided unless stated otherwise.
 - `mean` — arithmetic mean.
 - `sd` — sample standard deviation, denominator `n-1` (numpy `ddof=1`).
 - `se` — standard error of the mean, `sd / sqrt(n)`.
-- `ci95` — 95% confidence interval of the mean, `t_{0.975, n-1} * se`.
+- `ci95` — 95% confidence interval of the mean, `t_{0.975, n-1} * se`;
+  the t quantile is obtained by numerical inversion of the t CDF for every df
+  (including df>30), not by an undocumented normal approximation.
 - For `n = 1`, `sd`/`se`/`ci95` are `null`, not `0`.
 
 ## Correlation
 
-- Pearson `r` on pairwise-complete observations; reported with `n`.
+- Pearson `r` on complete pairs taken from the **same original rows**; x and y
+  missing values are never filtered independently.  Report `n` and, where defined,
+  the two-sided p-value.
 - Two-sided p-value via the t transform
   `t = r * sqrt((n-2)/(1-r^2))`, `df = n-2`, using the regularized incomplete
   beta function.  Requires `n >= 3`; a constant variable gives `r = null`.
 - The correlation heatmap fixes the colour scale to `[-1, 1]`; pairs with fewer
   than 3 complete observations or a constant variable are left blank (not 0).
+  A constant variable's diagonal cell is also blank because its self-correlation
+  is undefined.
 
 ## Regression
 
 - Ordinary least squares `y ~ x` (numpy `polyfit`, degree 1): slope, intercept,
   `R^2`, and a 95% mean-confidence band `mean ± t_{0.975,n-2} * SE_mean`.
 - Zero-variance `x` → slope/intercept/`R^2` are `null`.
+- For `n <= 2`, a fitted line may be shown but the 95% confidence band is
+  undefined (zero residual degrees of freedom); no zero-width band is fabricated.
 
 ## Group comparison and significance (only when requested)
 
@@ -38,10 +46,13 @@ every number.  All tests are two-sided unless stated otherwise.
 - Three or more groups, all approximately normal (a permissive skewness/kurtosis
   screening: `|skew| < 2` and `|excess kurtosis| < 7`) → **one-way ANOVA**
   (F statistic, `df1 = k-1`, `df2 = N-k`, p via the F distribution).
-- Otherwise → **Kruskal-Wallis H** (rank-based, ties averaged, chi-square p).
-- Pairwise labels (`ns`, `*`, `**`, `***` at 0.05/0.01/0.001) use Welch t-tests
-  and are reported without multiple-comparison correction; the note is stated
-  verbatim in the analysis record.  The chart caption names the method.
+- Otherwise → **Kruskal-Wallis H** (midranks, standard tie correction, chi-square p).
+- Post-hoc tests match the omnibus family: Welch t-tests after ANOVA; two-sided
+  Mann-Whitney U tests (normal approximation with tie and continuity correction)
+  after Kruskal-Wallis.  Three or more groups use **Holm-adjusted pairwise
+  p-values** for `ns`, `*`, `**`, `***`; the raw and adjusted p-values, test
+  statistics, correction and untestable-pair reasons are recorded.  The chart
+  caption names the method.
 
 ## Provided significance (passthrough)
 

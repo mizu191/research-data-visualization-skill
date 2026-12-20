@@ -29,9 +29,52 @@ from vizkit import (
 # Chart routing
 # ---------------------------------------------------------------------------
 
+def canonicalize_request(fig_req: dict) -> dict:
+    """Return one canonical request for both routing and figure construction.
+
+    Accept column strings or ``{column|name|field|variable: ...}`` mappings and
+    the common ``x_variable``/``colour``/``by`` spellings.  Performing this only
+    once prevents the router and the builder from seeing different variables.
+    """
+    req = dict(fig_req or {})
+
+    def col(*keys):
+        for key in keys:
+            value = req.get(key)
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                for sub in ("column", "name", "field", "variable", "key"):
+                    if value.get(sub) is not None:
+                        return str(value[sub])
+            elif str(value) != "":
+                return str(value)
+        return None
+
+    req["x"] = col("x", "x_variable", "x_col")
+    req["y"] = col("y", "y_variable", "y_col")
+    req["group"] = col("group", "color", "colour", "by")
+    req["component"] = col("component", "part")
+    variables = req.get("variables") or req.get("variable_list")
+    if variables is not None:
+        if not isinstance(variables, list):
+            variables = [variables]
+        normalized = []
+        for value in variables:
+            if isinstance(value, dict):
+                value = next((value.get(k) for k in
+                              ("column", "name", "field", "variable", "key")
+                              if value.get(k) is not None), None)
+            if value is not None:
+                normalized.append(str(value))
+        req["variables"] = normalized
+    return req
+
+
 def route_chart(fig_req: dict, col_types: dict) -> dict:
     """Decide the concrete chart type and record the decision and rejected
     alternatives.  Returns a routing record, never mutates the request."""
+    fig_req = canonicalize_request(fig_req)
     purpose = str(fig_req.get("purpose") or "").lower().strip()
     hint = str(fig_req.get("chart_hint") or fig_req.get("chart_type") or "").lower().strip()
     x = fig_req.get("x")
@@ -57,7 +100,13 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
         rejected.append("pie: composition not requested")
 
     elif purpose in ("comparison", "compare", "group", "difference"):
-        if x_type == "categorical" and y_type == "continuous":
+        if not x and not y and variables:
+            chart_type = ("bar_with_error_points" if error_bar in ("sd", "se", "ci95")
+                          else "comparison_auto")
+            reason = "explicit wide comparison columns -> long-form categorical comparison"
+            rejected.append("pie: angle encodes magnitude poorly; use position/length")
+            rejected.append("heatmap: a wide comparison is not a correlation request")
+        elif x_type == "categorical" and y_type == "continuous":
             if error_bar in ("sd", "se", "ci95"):
                 chart_type = "bar_with_error_points"
                 reason = f"categorical-vs-continuous comparison with explicit {error_bar} error bars"
@@ -153,6 +202,21 @@ def _numeric_values(rows: list[dict], col: str) -> list[float]:
     return out
 
 
+def _paired_numeric_values(rows: list[dict], x_col: str, y_col: str) -> tuple[list[float], list[float]]:
+    """Complete pairs from the same rows; never drop x and y independently."""
+    xs, ys = [], []
+    for r in rows:
+        try:
+            x = float(r.get(x_col))
+            y = float(r.get(y_col))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            xs.append(x)
+            ys.append(y)
+    return xs, ys
+
+
 def _label_and_unit(dictionary: dict, col: str, explicit_label: str | None,
                     explicit_unit: str | None) -> tuple[str, str | None]:
     entry = dictionary.get(col, {}) if isinstance(dictionary, dict) else {}
@@ -209,7 +273,12 @@ def _comparison_data(rows, x_col, y_col, group_col):
     groups = {}
     for r in rows:
         xv = str(r.get(x_col)) if r.get(x_col) is not None else None
-        gv = str(r.get(group_col)) if group_col and r.get(group_col) is not None else None
+        if group_col:
+            # Missing group membership is a visible, documented category rather
+            # than a silent reason to remove the observation from the figure.
+            gv = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
+        else:
+            gv = None
         yv = r.get(y_col)
         if xv is None or yv is None:
             continue
@@ -242,11 +311,14 @@ def build_comparison_auto(fig_spec: dict):
             all_vals.extend(v)
     if not all_vals:
         return None, {"error": "no numeric values for comparison"}
-    max_n = max(len(v) for gvals in series.values() for v in gvals.values()) if series else 0
+    sizes = [len(v) for gvals in series.values() for v in gvals.values() if v]
+    min_n = min(sizes) if sizes else 0
 
-    if max_n < 3:
+    # A single large group must not force n=1 or n=2 groups into a boxplot.
+    # Use raw points whenever any displayed group is too small for a boxplot.
+    if min_n < 3:
         return build_point_comparison(fig_spec)
-    if max_n >= 10:
+    if min_n >= 10:
         return build_boxplot_points(fig_spec)
     return build_point_comparison(fig_spec)
 
@@ -310,7 +382,8 @@ def build_point_comparison(fig_spec: dict):
             if means_x:
                 ax.scatter(means_x, means_y, marker="_", s=120, linewidths=2,
                            color=colors[g], zorder=4)
-                ax.plot(means_x, means_y, color=colors[g], lw=1.0, alpha=0.8, zorder=2)
+                # Do not connect means across unordered categories: position and
+                # point marks already encode the comparison without implying trend.
 
         cats_used = [c for c in categories if c in used_cats]
         ax.set_xticks([cat_positions[c] for c in cats_used])
@@ -319,12 +392,23 @@ def build_point_comparison(fig_spec: dict):
         ax.set_xlabel(xlabel)
         if horizontal:
             ax.tick_params(axis="x", rotation=45)
+        sig_info = None
+        if fig_spec.get("significance"):
+            all_vals = [v for gvals2 in series.values() for vals in gvals2.values() for v in vals]
+            ymax = max(all_vals) if all_vals else 0.0
+            sig_info = _draw_significance_brackets(ax, fig_spec, series, categories,
+                                                   cat_positions, ymax, "#333333")
+            if sig_info and sig_info.get("y_top_required") is not None:
+                ax.set_ylim(top=max(ax.get_ylim()[1], sig_info["y_top_required"]))
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if gvals and gvals != [None]:
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
 
     caption = _comparison_caption(fig_spec, stats, "point comparison (raw points + mean)")
+    if sig_info:
+        caption += (" " + (sig_info.get("method_note") or "significance markers shown") + ".")
     return fig, {"stats": stats, "caption": caption,
+                 "significance": sig_info,
                  "chart_family": "point_comparison",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
 
@@ -406,8 +490,8 @@ def build_bar_with_error_points(fig_spec: dict):
             ymax = max((st["mean"] + (st[err_key] or 0.0)) for st in stats.values()) if stats else 0.0
             sig_info = _draw_significance_brackets(ax, fig_spec, series, categories,
                                                    cat_positions, ymax, "#333333")
-            if sig_info:
-                ax.set_ylim(top=max(ax.get_ylim()[1], ymax * 1.25))
+            if sig_info and sig_info.get("y_top_required") is not None:
+                ax.set_ylim(top=max(ax.get_ylim()[1], sig_info["y_top_required"]))
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if n_series > 1:
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
@@ -504,8 +588,8 @@ def build_boxplot_points(fig_spec: dict):
             ymax = max(all_vals) if all_vals else 0.0
             sig_info = _draw_significance_brackets(ax, fig_spec, series, categories,
                                                    cat_positions, ymax, "#333333")
-            if sig_info:
-                ax.set_ylim(top=max(ax.get_ylim()[1], ymax * 1.25))
+            if sig_info and sig_info.get("y_top_required") is not None:
+                ax.set_ylim(top=max(ax.get_ylim()[1], sig_info["y_top_required"]))
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if gvals != [None]:
             handles = [Patch(facecolor=color_of[g], alpha=0.55, edgecolor=color_of[g],
@@ -582,10 +666,16 @@ def _draw_significance_brackets(ax, fig_spec, series, categories, cat_positions,
     else:
         pairs = info["result"].get("pairs") or []
         method_note = info["result"].get("method") or "computed"
-    n = len(pairs)
-    top = ymax
-    step = max(1.0, (ymax * 0.06)) if ymax > 0 else 1.0
-    for i, p in enumerate(pairs):
+    values = [v for gvals in series.values() for vals in gvals.values() for v in vals]
+    data_lo = min(values) if values else 0.0
+    data_hi = max(values) if values else ymax
+    span = data_hi - data_lo
+    if span <= 0:
+        span = max(abs(data_hi), 1.0)
+    top = max(ymax, data_hi)
+    step = span * 0.08
+    drawn = 0
+    for p in pairs:
         a = str(p.get("a"))
         b = str(p.get("b"))
         label = str(p.get("label") or p.get("p_label") or "")
@@ -594,12 +684,15 @@ def _draw_significance_brackets(ax, fig_spec, series, categories, cat_positions,
         if not label:
             continue  # a pair that could not be tested (e.g. n=1) is not drawn
         x1, x2 = cat_positions[a], cat_positions[b]
-        y = top + step * (i + 1)
+        drawn += 1
+        y = top + step * drawn
         ax.plot([x1, x1, x2, x2], [y - step * 0.3, y, y, y - step * 0.3],
                 color=color, lw=0.7)
         ax.text((x1 + x2) / 2.0, y, label,
                 ha="center", va="bottom", fontsize=7)
     info["method_note"] = method_note
+    info["drawn_pairs"] = drawn
+    info["y_top_required"] = top + step * (drawn + 1) if drawn else None
     return info
 
 
@@ -622,10 +715,9 @@ def build_scatter_with_fit(fig_spec: dict):
     group_col = fig_spec.get("group_col")
     fit_group = bool(fig_spec.get("fit_group"))
 
-    xs = _numeric_values(rows, x_col)
-    ys = _numeric_values(rows, y_col)
-    if not xs or not ys:
-        return None, {"error": "no finite x/y values for scatter"}
+    xs, ys = _paired_numeric_values(rows, x_col, y_col)
+    if not xs:
+        return None, {"error": "no complete finite x/y pairs for scatter"}
 
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)
@@ -641,7 +733,10 @@ def build_scatter_with_fit(fig_spec: dict):
     # Pairwise-complete per group.
     groups = {}
     for r in rows:
-        g = str(r.get(group_col)) if group_col and r.get(group_col) is not None else None
+        if group_col:
+            g = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
+        else:
+            g = None
         xv = r.get(x_col)
         yv = r.get(y_col)
         if xv is None or yv is None:
@@ -679,7 +774,13 @@ def build_scatter_with_fit(fig_spec: dict):
                 ax.fill_between(band["xs"], band["lower"], band["upper"],
                                 color="#555555", alpha=0.18, linewidth=0, zorder=1)
             if overall_fit.get("slope") is not None:
-                ax.plot(band["xs"], band["mean"], color="#222222", lw=1.2, zorder=2)
+                if band.get("xs"):
+                    line_x, line_y = band["xs"], band["mean"]
+                else:
+                    line_x = np.linspace(min(overall_x), max(overall_x), 100).tolist()
+                    line_y = (overall_fit["slope"] * np.asarray(line_x) +
+                              overall_fit["intercept"]).tolist()
+                ax.plot(line_x, line_y, color="#222222", lw=1.2, zorder=2)
 
         for g in gvals:
             pts = groups.get(g, [])
@@ -697,7 +798,12 @@ def build_scatter_with_fit(fig_spec: dict):
                     ax.fill_between(band["xs"], band["lower"], band["upper"],
                                     color=colors[g], alpha=0.15, linewidth=0, zorder=1)
                 if gf.get("slope") is not None:
-                    ax.plot(band["xs"], band["mean"], color=colors[g], lw=1.2, zorder=2)
+                    if band.get("xs"):
+                        line_x, line_y = band["xs"], band["mean"]
+                    else:
+                        line_x = np.linspace(min(gx), max(gx), 100).tolist()
+                        line_y = (gf["slope"] * np.asarray(line_x) + gf["intercept"]).tolist()
+                    ax.plot(line_x, line_y, color=colors[g], lw=1.2, zorder=2)
 
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
@@ -726,8 +832,10 @@ def _scatter_caption(fig_spec, corr, fit, fit_group):
         parts.append(f"Pearson r = {corr['r']:.3f} (n = {corr['n']}); "
                      f"OLS slope = {fit['slope']:.3g}, intercept = {fit['intercept']:.3g}, "
                      f"R^2 = {fit['r2']:.3f}." if fit.get('slope') is not None else "")
-    if fit_group:
-        parts.append("Fitted per group (OLS with 95% mean-confidence band).")
+    if fit and fit.get("n", 0) <= 2:
+        parts.append("Two-point OLS only; a 95% confidence band is undefined (df=0).")
+    elif fit_group:
+        parts.append("Fitted per group (OLS with 95% mean-confidence band where df>0).")
     else:
         parts.append("Fitted overall (OLS with 95% mean-confidence band).")
     return " ".join(parts)
@@ -750,17 +858,29 @@ def build_correlation_heatmap(fig_spec: dict):
     if n < 2:
         return None, {"error": f"need >=2 continuous variables, got {n}"}
 
-    # Pairwise-complete Pearson matrix.
+    # Pairwise-complete Pearson matrix.  Cache each pair result so the rendered
+    # matrix and the machine-readable records use exactly the same complete rows.
     mat = np.full((n, n), np.nan)
+    pair_stats = {}
     for i in range(n):
-        for j in range(n):
+        for j in range(i, n):
             if i == j:
-                mat[i, j] = 1.0
-            else:
                 xi = _numeric_values(rows, variables[i])
-                xj = _numeric_values(rows, variables[j])
-                r = pearson_r(xi, xj)
-                mat[i, j] = r["r"] if r["r"] is not None else np.nan
+                defined = len(xi) >= 3 and float(np.std(xi, ddof=1)) > 0.0
+                mat[i, j] = 1.0 if defined else np.nan
+                pair_stats[(i, j)] = {"n": len(xi), "r": 1.0 if defined else None,
+                                      "p": None,
+                                      "reason": None if defined else "constant or n<3"}
+            else:
+                xi, xj = _paired_numeric_values(rows, variables[i], variables[j])
+                pc = pearson_r(xi, xj)
+                pair_stats[(i, j)] = pc
+                value = pc["r"] if pc["r"] is not None else np.nan
+                mat[i, j] = value
+                mat[j, i] = value
+    if not any(pair_stats[(i, j)].get("r") is not None
+               for i in range(n) for j in range(i + 1, n)):
+        return None, {"error": "no variable pair has a defined Pearson correlation"}
 
     short_names = []
     for v in variables:
@@ -818,12 +938,11 @@ def build_correlation_heatmap(fig_spec: dict):
     for i in range(n):
         for j in range(i + 1, n):
             r = mat[i, j]
-            xi = _numeric_values(rows, variables[i])
-            xj = _numeric_values(rows, variables[j])
-            pc = pearson_r(xi, xj)
+            pc = pair_stats[(i, j)]
             matrix_records.append({"x": variables[i], "y": variables[j],
                                    "r": (float(r) if not np.isnan(r) else None),
-                                   "n": pc.get("n")})
+                                   "n": pc.get("n"), "p": pc.get("p"),
+                                   "reason": pc.get("reason")})
     return fig, {"stats": {"matrix": {v: {variables[j]: (None if np.isnan(mat[i, j]) else float(mat[i, j]))
                                           for j in range(n)} for i, v in enumerate(variables)},
                            "records": matrix_records},
@@ -871,7 +990,10 @@ def build_line_series(fig_spec: dict):
             if not math.isfinite(xf):
                 continue
             x_iso = None
-        pts.append((xf, yf, str(r.get(group_col)) if group_col else None, x_iso))
+        group_value = None
+        if group_col:
+            group_value = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
+        pts.append((xf, yf, group_value, x_iso))
 
     if not pts:
         return None, {"error": "no finite x/y values for line series"}
@@ -973,6 +1095,10 @@ def build_histogram(fig_spec: dict):
         return None, {"error": "no finite values for histogram"}
 
     n_bins = int(np.ceil(1 + np.log2(len(values)))) if len(values) > 1 else 1  # Sturges
+    if len(values) > 1 and max(values) > min(values):
+        bin_edges = np.linspace(min(values), max(values), n_bins + 1)
+    else:
+        bin_edges = n_bins
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)
     fs = base_font_size_for(width, height)
@@ -987,17 +1113,19 @@ def build_histogram(fig_spec: dict):
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
         if group_col:
-            gvals = sorted(set(str(r.get(group_col)) for r in rows
-                               if r.get(group_col) is not None))
+            gvals = sorted(set(str(r.get(group_col)) if r.get(group_col) is not None
+                               else "Missing" for r in rows))
             colors = grayscale_ordered_colors(gvals)
             for g in gvals:
-                gvals_num = _numeric_values([r for r in rows if str(r.get(group_col)) == g], x_col)
+                gvals_num = _numeric_values(
+                    [r for r in rows if (str(r.get(group_col))
+                     if r.get(group_col) is not None else "Missing") == g], x_col)
                 if gvals_num:
-                    ax.hist(gvals_num, bins=n_bins, alpha=0.5, color=colors[g],
+                    ax.hist(gvals_num, bins=bin_edges, alpha=0.5, color=colors[g],
                             label=g, edgecolor="white", linewidth=0.4)
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
         else:
-            ax.hist(values, bins=n_bins, alpha=0.8, color="#0072B2",
+            ax.hist(values, bins=bin_edges, alpha=0.8, color="#0072B2",
                     edgecolor="white", linewidth=0.4)
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Count")
@@ -1006,6 +1134,8 @@ def build_histogram(fig_spec: dict):
     caption = (f"{fig_spec.get('figure_id', '')} histogram of {xlabel} "
                f"(Sturges bins, n = {len(values)}).")
     return fig, {"stats": {"n": len(values), "bins": n_bins,
+                           "bin_edges": (bin_edges.tolist() if hasattr(bin_edges, "tolist")
+                                         else bin_edges),
                            **sample_stats(values)},
                  "caption": caption, "chart_family": "histogram",
                  "layout_adjustment": []}
@@ -1031,24 +1161,42 @@ def build_stacked_bar(fig_spec: dict):
         v = r.get(comp_col) if comp_col else None
         if v is not None and str(v) not in comps:
             comps.append(str(v))
+    if not categories or not comps or comp_col is None:
+        return None, {"error": "stacked bars need non-empty whole and component columns"}
 
     table = {c: {g: 0.0 for g in comps} for c in categories}
     counts = {c: 0 for c in categories}
-    for r in rows:
+    excluded = []
+    for row_index, r in enumerate(rows):
         c = str(r.get(x_col)) if r.get(x_col) is not None else None
         g = str(r.get(comp_col)) if comp_col and r.get(comp_col) is not None else None
-        if c is None:
+        if c is None or g is None:
+            excluded.append({"row_index": row_index, "reason": "missing category or component"})
             continue
         try:
-            val = float(r.get(y_col)) if r.get(y_col) is not None else 0.0
-        except (TypeError, ValueError):
+            if r.get(y_col) is None:
+                raise ValueError("missing numeric value")
+            val = float(r.get(y_col))
+        except (TypeError, ValueError) as exc:
+            excluded.append({"row_index": row_index, "reason": str(exc)})
             continue
         if not math.isfinite(val):
-            continue
-        if g is None:
+            excluded.append({"row_index": row_index, "reason": "non-finite numeric value"})
             continue
         table[c][g] += val
         counts[c] += 1
+    if sum(counts.values()) == 0:
+        return None, {"error": "no finite stacked-bar observations", "excluded": excluded}
+
+    purpose = str(fig_spec.get("purpose") or "").lower()
+    normalize = purpose in ("proportion", "percentage", "share")
+    plot_table = table
+    if normalize:
+        plot_table = {}
+        for c in categories:
+            total = sum(table[c].values())
+            plot_table[c] = {g: (table[c][g] / total if total > 0 else None)
+                             for g in comps}
 
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)
@@ -1061,7 +1209,8 @@ def build_stacked_bar(fig_spec: dict):
                              "legend.fontsize": fs - 1})
 
     xlabel = _axis_label(fig_spec.get("x_label", str(x_col)), fig_spec.get("x_unit"))
-    ylabel = _axis_label(fig_spec.get("y_label", str(y_col)), fig_spec.get("y_unit"))
+    ylabel = ("Proportion" if normalize else
+              _axis_label(fig_spec.get("y_label", str(y_col)), fig_spec.get("y_unit")))
     colors = categorical_colors(len(comps))
 
     with rc_ctx:
@@ -1069,10 +1218,13 @@ def build_stacked_bar(fig_spec: dict):
         ax = fig.add_subplot(111)
         bottoms = np.zeros(len(categories))
         for ci, comp in enumerate(comps):
-            vals = [table[c][comp] for c in categories]
+            vals = [(plot_table[c][comp] if plot_table[c][comp] is not None else 0.0)
+                    for c in categories]
             ax.bar(categories, vals, bottom=bottoms, color=colors[ci],
                    label=comp, alpha=0.85, edgecolor="white", linewidth=0.3)
             bottoms += np.array(vals)
+        if normalize:
+            ax.set_ylim(0, 1)
         if horizontal:
             ax.tick_params(axis="x", rotation=45)
         ax.set_ylabel(ylabel)
@@ -1081,9 +1233,15 @@ def build_stacked_bar(fig_spec: dict):
         ax.legend(title=fig_spec.get("group_label") or "", loc="best")
 
     caption = (f"{fig_spec.get('figure_id', '')} stacked bars of {ylabel} by {xlabel}, "
-               f"composed of {comp_col}; bars start at zero and totals are the "
-               f"sum of stacked segments.")
-    return fig, {"stats": {"table": table, "n_per_category": counts},
+               f"composed of {comp_col}; bars start at zero. " +
+               ("Segments are normalized within each category; a zero-total category "
+                "has no defined proportion." if normalize else
+                "Totals are the sum of stacked segments.") +
+               (f" Excluded rows: {len(excluded)} (missing or non-finite values are not zero-imputed)."
+                if excluded else ""))
+    return fig, {"stats": {"table": plot_table, "raw_sums": table,
+                           "normalized": normalize, "n_per_category": counts,
+                           "excluded": excluded},
                  "caption": caption, "chart_family": "stacked_bar",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
 
@@ -1102,6 +1260,8 @@ def build_category_count(fig_spec: dict):
             continue
         counts[str(v)] = counts.get(str(v), 0) + 1
     items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if not items:
+        return None, {"error": "no non-missing categories to count"}
 
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)

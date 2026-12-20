@@ -47,7 +47,9 @@ def _is_finite_number(value) -> bool:
 # ---------------------------------------------------------------------------
 
 def load_json(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
+    # utf-8-sig also accepts ordinary UTF-8 and removes a Windows BOM, which
+    # would otherwise become part of the first CSV/JSON column name.
+    with open(path, "r", encoding="utf-8-sig") as f:
         return json.load(f)
 
 
@@ -137,13 +139,18 @@ def load_dataset(spec: dict, case_dir: str, source_path: str) -> dict:
 
     Supports inline ``rows``/``data``, CSV, TSV, JSON and SQLite.
     """
-    # Inline rows take precedence when present.
+    # Inline rows take precedence when present.  An explicitly empty inline
+    # table is valid input (its columns may come only from the dictionary); it
+    # must produce an honest empty result, not "dataset not found".
     inline = _first(spec, "rows", "data", "records")
-    if isinstance(inline, list) and inline and isinstance(inline[0], dict):
-        return _rows_from_inline(inline)
-
     rel = _first(spec, "path", "file", "filename", "url",
                  "db", "database", "db_path", "sqlite")
+    if isinstance(inline, list) and inline and isinstance(inline[0], dict):
+        return _rows_from_inline(inline)
+    if isinstance(inline, list) and not inline and rel is None:
+        declared_columns = list(_normalise_dictionary(spec).keys())
+        return {"columns": declared_columns, "rows": [], "origin": "inline",
+                "empty": True}
     if rel is None:
         return {"columns": [], "rows": [], "error": "no dataset path or inline rows"}
 
@@ -179,21 +186,42 @@ def _rows_from_inline(rows: list[dict]) -> dict:
 
 
 def _load_sqlite(path: str, spec: dict) -> dict:
-    table = _first(spec, "table", "table_name", "query")
+    table = _first(spec, "table", "table_name")
+    query = spec.get("query") or spec.get("sql")
+    # The connection itself is read-only.  Additionally restrict an explicit
+    # query to one SELECT/WITH statement so a query field is never treated as a
+    # table name and cannot invoke pragmas or administrative statements.
+    if query is not None:
+        query = str(query).strip()
+        if not re.match(r"(?is)^(select|with)\b", query):
+            return {"columns": [], "rows": [],
+                    "error": "SQLite query must be a read-only SELECT or WITH statement"}
+        if ";" in query.rstrip(";"):
+            return {"columns": [], "rows": [],
+                    "error": "SQLite query must contain exactly one statement"}
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         cur = conn.cursor()
-        tables = [r[0] for r in cur.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()]
-        if table is None:
-            if not tables:
-                return {"columns": [], "rows": [], "error": "no tables in database"}
-            table = _pick_data_table(cur, tables, spec)
-        cur.execute(f'SELECT * FROM "{table}"')
+        if query:
+            cur.execute(query)
+            origin = f"sqlite:{os.path.basename(path)}:query"
+        else:
+            tables = [r[0] for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()]
+            if table is None:
+                if not tables:
+                    return {"columns": [], "rows": [], "error": "no tables in database"}
+                table = _pick_data_table(cur, tables, spec)
+            quoted = str(table).replace('"', '""')
+            cur.execute(f'SELECT * FROM "{quoted}"')
+            origin = f"sqlite:{os.path.basename(path)}:{table}"
         columns = [d[0] for d in cur.description]
         rows = [dict(zip(columns, r)) for r in cur.fetchall()]
-        return {"columns": columns, "rows": rows, "origin": f"sqlite:{os.path.basename(path)}:{table}"}
+        result = {"columns": columns, "rows": rows, "origin": origin}
+        if query:
+            result["query"] = query
+        return result
     finally:
         conn.close()
 
@@ -228,11 +256,14 @@ def _pick_data_table(cur, tables: list[str], spec: dict) -> str:
 
 
 def _load_delimited(path: str, delim: str | None) -> dict:
-    with open(path, "r", encoding="utf-8", newline="") as f:
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
         sample = f.read(8192)
     if delim is None:
-        delim = "\t" if sample.count("\t") > sample.count(",") else ","
-    with open(path, "r", encoding="utf-8", newline="") as f:
+        try:
+            delim = csv.Sniffer().sniff(sample, delimiters=",\t;").delimiter
+        except csv.Error:
+            delim = "\t" if sample.count("\t") > sample.count(",") else ","
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f, delimiter=delim)
         columns = reader.fieldnames or []
         rows = [dict(r) for r in reader]
@@ -240,7 +271,7 @@ def _load_delimited(path: str, delim: str | None) -> dict:
 
 
 def _load_json_table(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
     if isinstance(data, list):
         return _rows_from_inline(data)
@@ -295,6 +326,11 @@ def infer_types(columns: list[str], rows: list[dict],
             continue
         values = [r.get(col) for r in rows if r.get(col) is not None
                   and not _is_missing(r.get(col))]
+        role = str(dictionary.get(col, {}).get("role", "")).lower()
+        if role in ("class", "label", "category", "categorical", "group", "cultivar") and \
+                len(set(str(v) for v in values)) <= 50:
+            types[col] = "categorical"
+            continue
         numeric = sum(1 for v in values if _is_finite_number(v))
         if values and numeric / len(values) >= 0.9:
             types[col] = "continuous"
@@ -352,12 +388,21 @@ def clean_dataset(columns: list[str], rows: list[dict],
     duplicate_count = 0
     kept = []
     dropped = []
+    duplicate_rows = []
+    value_changes = []
+    sentinel_counts = {c: 0 for c in columns}
+    declared_missing_counts = {c: 0 for c in columns}
     for i, row in enumerate(rows):
-        key = json.dumps({c: str(row.get(c)) for c in columns}, sort_keys=True)
+        # Preserve type in the duplicate key: null and the literal string
+        # "None" are different observations and must not collide.
+        key = json.dumps({c: row.get(c) for c in columns}, sort_keys=True,
+                         ensure_ascii=False, default=str)
         if key in seen_rows:
             duplicate_count += 1
-            dropped.append({"row_index": i, "reason": "duplicate"})
+            duplicate_rows.append({"row_index": i, "reason": "duplicate",
+                                   "removed": bool(drop_duplicates)})
             if drop_duplicates:
+                dropped.append({"row_index": i, "reason": "duplicate"})
                 continue
         else:
             seen_rows.add(key)
@@ -365,15 +410,22 @@ def clean_dataset(columns: list[str], rows: list[dict],
         clean_row = {}
         for col in columns:
             val = row.get(col)
+            reason = None
             if _is_missing(val):
+                reason = "missing"
+            elif str(val).strip().lower() in missing_marker_by_col[col]:
+                reason = "declared_missing_value"
+                declared_missing_counts[col] += 1
+            elif _match_sentinel(val, sentinel_by_col[col]):
+                reason = "sentinel"
+                sentinel_counts[col] += 1
+            if reason:
                 clean_row[col] = None
-                continue
-            sval = str(val).strip()
-            if sval.lower() in missing_marker_by_col[col] or \
-                    _match_sentinel(val, sentinel_by_col[col]):
-                clean_row[col] = None
-                continue
-            clean_row[col] = val
+                value_changes.append({"row_index": i, "column": col,
+                                      "original": val, "replacement": None,
+                                      "reason": reason})
+            else:
+                clean_row[col] = val
         kept.append({"row_index": i, "values": clean_row})
 
     missing_counts = {c: 0 for c in columns}
@@ -388,7 +440,11 @@ def clean_dataset(columns: list[str], rows: list[dict],
         "n_duplicates_removed": duplicate_count if drop_duplicates else 0,
         "duplicates_kept_and_reported": duplicate_count if not drop_duplicates else 0,
         "missing_by_column": missing_counts,
+        "sentinel_by_column": {c: n for c, n in sentinel_counts.items() if n},
+        "declared_missing_by_column": {c: n for c, n in declared_missing_counts.items() if n},
         "dropped": dropped,
+        "duplicate_rows": duplicate_rows,
+        "value_changes": value_changes,
         "drop_duplicates": drop_duplicates,
         "missing_markers": sorted(DEFAULT_MISSING_MARKERS),
         "sentinels": {c: sorted(sentinel_by_col[c]) for c in columns
@@ -426,50 +482,70 @@ def _match_sentinel(val, sentinel_set: set) -> bool:
 
 def aggregate_technical_replicates(rows: list[dict], unit_col: str,
                                    value_cols: list[str],
-                                   group_cols: list[str] | None = None) -> dict:
-    """Average technical replicates within an experimental unit.
+                                   group_cols: list[str] | None = None,
+                                   source_indices: list[int] | None = None) -> dict:
+    """Average technical repeats within each independent experimental unit.
 
-    Long-format data often has several rows per ``unit_col`` (the independent
-    experimental unit) measuring the same ``value_cols``.  For a correct
-    SD/SEM those technical repeats must be averaged before treating each unit
-    as one observation.  This function returns unit-level rows plus a record of
-    how many technical replicates were collapsed, so the aggregation is
-    traceable rather than silent.
+    ``group_cols`` must include every design column (x, colour/group, component)
+    so one unit is never silently merged across treatments.  Each value column
+    has its own finite-observation count; a missing response therefore cannot
+    dilute the mean by being counted as zero.  ``row_lineage`` maps every
+    aggregated output row back to all of its original source rows.
     """
     group_cols = [c for c in (group_cols or []) if c]
-    key_cols = [unit_col] + [c for c in group_cols if c != unit_col]
+    key_cols = list(dict.fromkeys([unit_col] + group_cols))
     buckets: dict[tuple, dict] = {}
-    for r in rows:
+    for pos, r in enumerate(rows):
         key = tuple(str(r.get(c)) for c in key_cols)
-        bucket = buckets.setdefault(key, {"n": 0, "sums": {c: 0.0 for c in value_cols},
-                                          "row": {}})
+        bucket = buckets.setdefault(key, {
+            "n": 0,
+            "sums": {c: 0.0 for c in value_cols},
+            "counts": {c: 0 for c in value_cols},
+            "row": {},
+            "source_rows": [],
+        })
         bucket["n"] += 1
+        bucket["source_rows"].append(
+            int(source_indices[pos]) if source_indices is not None else pos)
         for c in value_cols:
             v = r.get(c)
-            if v is None:
+            if not _is_finite_number(v):
                 continue
-            try:
-                bucket["sums"][c] += float(v)
-            except (TypeError, ValueError):
-                continue
-        # Keep first-seen values for categorical/non-aggregated columns.
+            bucket["sums"][c] += float(v)
+            bucket["counts"][c] += 1
         if not bucket["row"]:
             bucket["row"] = {c: r.get(c) for c in r.keys() if c not in value_cols}
+        else:
+            # Guard against an underspecified design key instead of silently
+            # retaining the first treatment label.
+            for c in key_cols:
+                if str(bucket["row"].get(c)) != str(r.get(c)):
+                    raise ValueError(f"experimental unit {key!r} has conflicting {c} values")
     out_rows = []
     agg_report = []
+    row_lineage = []
     for key, b in buckets.items():
-        n = b["n"]
         merged = dict(b["row"])
+        per_col_counts = {}
         for c in value_cols:
-            merged[c] = b["sums"][c] / n if n else None
+            n_c = b["counts"][c]
+            merged[c] = b["sums"][c] / n_c if n_c else None
+            per_col_counts[c] = n_c
         merged[unit_col] = key[0]
         out_rows.append(merged)
-        if n > 1:
-            agg_report.append({"unit": key[0], "technical_replicates": n})
+        agg_report.append({"unit": key[0], "design_key": dict(zip(key_cols, key)),
+                           "technical_replicates": b["n"],
+                           "finite_counts": per_col_counts,
+                           "source_row_indices": b["source_rows"]})
+        row_lineage.append({"plotted_row_index": len(out_rows) - 1,
+                            "source_row_indices": b["source_rows"],
+                            "transform": "mean within experimental unit",
+                            "unit_col": unit_col})
     n_reduced = sum(1 for b in buckets.values() if b["n"] > 1)
     return {"rows": out_rows, "n_units": len(out_rows),
             "n_collapsed_units": n_reduced,
             "collapsed": agg_report,
+            "row_lineage": row_lineage,
             "unit_col": unit_col,
             "value_cols": value_cols}
 

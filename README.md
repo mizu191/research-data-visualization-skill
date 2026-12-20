@@ -13,17 +13,21 @@ distribution, composition, category counts, and correlation heatmaps — with:
   markers / duplicates are recorded, never silently dropped; numeric sentinels
   such as `-999` also match `-999.0`);
 - purpose × data-type chart routing with rejected alternatives;
-- documented statistics: descriptive stats, Pearson r with p, OLS with 95% CI
-  band, and — only when requested — Welch t / ANOVA / Kruskal-Wallis significance;
+- documented statistics: descriptive stats with exact t quantiles, pairwise-complete
+  Pearson r with p, OLS with a 95% CI band when df>0, and — only when requested —
+  Welch / ANOVA / tie-corrected Kruskal-Wallis with Welch or Mann-Whitney post-hoc
+  tests and Holm-adjusted significance labels;
 - colour-blind-safe (Okabe-Ito) and grayscale-ordered encoding;
 - full axis/unit/error-bar/caption annotation, plus an explicit per-figure
   `chart_elements` completeness record;
-- technical-replicate aggregation (`unit_id`/`replicate_unit`) and datetime axes;
-- journal-grade export: embedded-font PDF + ≥300 dpi PNG + editable SVG;
-- reproducible evidence: source snapshot, cleaned TSV, hashes, versions, and a
-  byte-deterministic re-run guarantee;
-- a structured `result.json` that keeps `case_id` and the case's
-  `output_contract`.
+- design-aware technical-replicate aggregation, explicit wide-to-long comparison,
+  datetime axes, and SQLite SELECT/WITH queries;
+- journal-grade export: embedded-font PDF + ≥300 dpi PNG + editable SVG, checked
+  against actual file bytes;
+- reproducible evidence: source snapshot, exact renderer-input TSV and original-row
+  lineage, code snapshot, hashes, versions, and independent numerical rechecks;
+- a structured `result.json` that keeps `case_id` and every `output_contract`
+  field, honors declared types, and reports unmet fields/failures honestly.
 
 ## Layout
 
@@ -31,7 +35,8 @@ distribution, composition, category counts, and correlation heatmaps — with:
 - `scripts/pipeline.py` — deterministic end-to-end pipeline.
 - `scripts/vizkit.py`, `scripts/dataio.py`, `scripts/plotting.py` — helpers.
 - `scripts/validate.py`, `scripts/validate_figures.py` — self-checks.
-- `scripts/test_pipeline.py` — regression suite (17 checks over edge cases).
+- `scripts/test_pipeline.py` — regression suite (73 numerical, contract, edge-case
+  and byte-reproducibility checks).
 - `references/` — output contract, chart selection, encoding, export,
   statistical methods.
 - `examples/min_example/` — a synthetic 24-row example (not a formal case result).
