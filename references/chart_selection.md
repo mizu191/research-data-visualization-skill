@@ -1,49 +1,52 @@
 # Chart selection rules
 
-A chart is chosen by (analysis purpose, data types), not by habit.  This is the
-decision table implemented in `scripts/plotting.py:route_chart`.
+Routing is determined by analysis purpose and resolved column types in
+`plotting.route_chart`, with reasons and rejected alternatives retained in each
+figure record.
 
-## Decision table
+| x / request | y / purpose | chosen chart |
+| --- | --- | --- |
+| categorical | continuous comparison + explicit interval | mean bar + SD/SEM/CI95 + raw points |
+| categorical | comparison with very small groups | points + mean, undefined dispersion omitted |
+| categorical | comparison with large groups | Tukey boxplot + raw points |
+| continuous | continuous relationship, no fit | scatter only |
+| continuous | continuous relationship + `fit` | scatter + pooled OLS |
+| continuous + group | relationship + `fit_group` | scatter + one OLS per group |
+| multiple continuous variables | correlation heatmap hint | pairwise-complete Pearson matrix |
+| ordered numeric/datetime | trend | raw points + repeated-x mean line |
+| continuous | distribution | shared-edge Sturges histogram |
+| whole + component | non-negative composition | stacked values or proportions |
+| categorical | count/frequency | sorted count bars |
 
-| x type | y type | purpose | chosen | rejected and why |
-| --- | --- | --- | --- | --- |
-| categorical | continuous | comparison + error_bar | `bar_with_error_points` | pie: angle encodes magnitude poorly; line: unordered categories must not be connected |
-| categorical | continuous | comparison (any n<3) | `point_comparison` | pie; line |
-| categorical | continuous | comparison (any n≥10) | `boxplot_points` | pie; line |
-| continuous | continuous | correlation | `scatter_with_fit` | line: unordered observations must not be connected; bar: x is not categorical |
-| (many continuous) | — | correlation / heatmap hint | `correlation_heatmap` | scatter: cannot show a matrix |
-| ordered / datetime | continuous | trend / time | `line_series` | bar: time series as grouped bars obscures the trend |
-| continuous | — | distribution | `histogram` (Sturges) | pie: distribution is not composition |
-| categorical | numeric measure | composition | `stacked_bar` | pie: area/angle compare poorly |
-| categorical | — | count / frequency | `category_count` (sorted horizontal) | pie |
+Pie charts and angle/area magnitude encodings are not implemented. Unordered
+observations are not connected by lines. Bars use a zero baseline. A wide
+comparison is converted to long form only with a shared unit or explicit
+reviewed `allow_shared_scale=true`; incompatible units fail.
 
-## Why not pie charts
+## Comparison sample size and intervals
 
-Human perception compares length/position far more accurately than angle or
-area (Cleveland & McGill).  Pie charts are rejected for every comparison,
-distribution, composition and count route in this skill, unless a case
-explicitly and only requests one (which is then honoured and recorded).
+Small groups retain their observations without inventing dispersion. For n=1,
+SD/SEM/CI95 are undefined and no error bar is drawn. Explicit intervals use
+sample SD, SEM=SD/√n, or t-based 95% CI. Large-n boxplots use linear quartiles,
+Tukey 1.5×IQR whiskers, and retained outliers. Exact per-group values are in
+`figure_N_statistics.tsv`.
 
-## Sample-size routing for comparisons
+## Fits are opt-in
 
-- group n < 3: raw points + mean marker only; no summary error (SD undefined).
-- 3 ≤ n < 10: raw points + mean; error bar only when explicitly requested.
-- n ≥ 10: boxplot (median, IQR, 1.5·IQR whiskers) + jittered raw points.
+`fit=true`, `fit_group=true`, `fit_by_group=true`, or `fit_line=true` activates
+OLS. Without one of these fields, no line is introduced—even if a confidence
+band was mentioned. Grouped fits have independent group statistics and captions.
+A band requires residual df>0; undefined bands are recorded rather than drawn as
+zero width.
 
-`error_bar` must be one of `sd` (sample SD, ddof=1), `se` (SEM = sd/√n),
-`ci95` (95% CI of the mean, t-based).  Undefined values are `null`, never 0.
+## Heatmaps and distributions
 
-## Fit and confidence band
+Heatmap scale is fixed to [-1,1]. Constant/insufficient cells are grey `NA`, not
+zero or an implied diagonal one. Full pair n/r/p values are always tabulated.
+Cell annotations are omitted above 16 variables; short keys and wider automatic
+canvas are used when needed without overriding explicit journal dimensions.
 
-- `scatter_with_fit` fits OLS; a 95% mean-confidence band is drawn (t-based).
-- `fit_group=true` fits separately per group; otherwise one overall fit.
-- Zero-variance x or <2 complete pairs → no fit (recorded as `null`), but the
-  points are still drawn.
-
-## Correlation heatmap
-
-- Pairwise-complete Pearson r.
-- Colour scale fixed to [-1, 1] with a colourbar (a fixed scale keeps magnitude
-  honest across plots).
-- Constant variables or pairs with <3 complete observations are blank (`null`),
-  never 0.
+Histograms use common edges across groups and export every group's count in every
+bin. Line charts export each repeated-x mean and its source n. Stacked charts
+reject negative components and distinguish observed, true-zero, unobserved, and
+zero-total-undefined states.

@@ -22,7 +22,7 @@ from vizkit import (
     sample_stats, pearson_r, ols_fit, confidence_band, _is_finite,
     apply_theme, mm_to_inch, base_font_size_for, height_for_categories,
     resolve_font, find_cjk_font_for_labels, sha256_text, stable_seed,
-    parse_datetime, pairwise_significance, normality_heuristic,
+    parse_datetime, pairwise_significance, normality_heuristic, contrast_ratio,
 )
 
 # ---------------------------------------------------------------------------
@@ -94,6 +94,35 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
         reason = "explicit heatmap request for a correlation matrix"
         rejected.append("scatter: only two variables cannot show a full correlation matrix")
 
+    elif hint in ("scatter", "scatter_with_fit"):
+        chart_type = "scatter_with_fit" if fig_req.get("fit") or fig_req.get("fit_group") else "scatter"
+        reason = "explicit scatter request; fit is a separate opt-in layer"
+        rejected.append("line: unordered observations must not be connected")
+    elif hint in ("hist", "histogram"):
+        chart_type = "histogram"
+        reason = "explicit histogram request"
+        rejected.append("pie: distribution is not composition")
+    elif hint in ("line", "line_series"):
+        chart_type = "line_series"
+        reason = "explicit ordered line-series request"
+        rejected.append("bar: ordered trend is encoded by position and line")
+    elif hint in ("stacked", "stacked_bar"):
+        chart_type = "stacked_bar"
+        reason = "explicit stacked composition request"
+        rejected.append("pie: angle/area compare poorly")
+    elif hint in ("count", "category_count", "bar_count"):
+        chart_type = "category_count"
+        reason = "explicit category-count request"
+        rejected.append("pie: angle encoding avoided")
+    elif hint in ("box", "boxplot", "boxplot_points"):
+        chart_type = "boxplot_points"
+        reason = "explicit boxplot request with raw observations retained"
+        rejected.append("bar-only: hides distribution and sample size")
+    elif hint in ("bar", "bar_with_error_points"):
+        chart_type = "bar_with_error_points"
+        reason = "explicit bar-with-interval request"
+        rejected.append("pie: angle encoding avoided")
+
     elif purpose == "correlation" and (variables or hint == "heatmap"):
         chart_type = "correlation_heatmap"
         reason = "correlation purpose over multiple variables -> heatmap"
@@ -129,8 +158,12 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
             reason = "temporal x -> line series, sorted by time"
             rejected.append("bar: time series as grouped bars obscures the trend")
         elif x_type == "continuous" and y_type == "continuous":
-            chart_type = "scatter_with_fit"
-            reason = "continuous-vs-continuous relationship -> scatter with optional fit"
+            requested_fit = bool(fig_req.get("fit") or fig_req.get("fit_group") or
+                                 fig_req.get("fit_by_group") or fig_req.get("fit_line"))
+            chart_type = "scatter_with_fit" if requested_fit else "scatter"
+            reason = ("continuous relationship -> scatter with explicitly requested OLS"
+                      if requested_fit else
+                      "continuous relationship -> observations only; OLS not requested")
             rejected.append("line: unordered observations must not be connected")
             rejected.append("bar: continuous x is not categorical")
         else:
@@ -161,8 +194,10 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
     else:
         # Fallback: infer from types.
         if x_type == "continuous" and y_type == "continuous":
-            chart_type = "scatter_with_fit"
-            reason = "fallback: two continuous variables -> scatter"
+            requested_fit = bool(fig_req.get("fit") or fig_req.get("fit_group") or
+                                 fig_req.get("fit_by_group") or fig_req.get("fit_line"))
+            chart_type = "scatter_with_fit" if requested_fit else "scatter"
+            reason = "fallback: two continuous variables -> scatter; fit only if requested"
         elif x_type == "categorical" and y_type == "continuous":
             chart_type = "comparison_auto"
             reason = "fallback: categorical x continuous y -> comparison"
@@ -182,6 +217,25 @@ def route_chart(fig_req: dict, col_types: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Shared small helpers
 # ---------------------------------------------------------------------------
+
+MISSING_GROUP = "\x00vizkit-missing-group"
+
+
+def _group_key(value):
+    return MISSING_GROUP if value is None else str(value)
+
+
+def _display_group(value):
+    return "(missing)" if value == MISSING_GROUP else str(value)
+
+
+def _stat_key(category, group=None):
+    # Structured components are escaped to prevent 'A|B' + 'C' collisions.
+    def esc(value):
+        return str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return esc(category) + ("|" + esc(_display_group(group))
+                            if group is not None else "")
+
 
 def _column_values(rows: list[dict], col: str) -> list:
     return [r.get(col) for r in rows if r.get(col) is not None]
@@ -260,6 +314,21 @@ def _finalize_axes(ax, xlabel: str, ylabel: str, title: str | None,
 # Comparison builders
 # ---------------------------------------------------------------------------
 
+def _box_statistics(values):
+    arr = np.asarray(sorted(float(v) for v in values), dtype=float)
+    q1, median, q3 = (float(v) for v in np.percentile(arr, [25, 50, 75],
+                                                      method="linear"))
+    iqr = q3 - q1
+    low_fence, high_fence = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    within = arr[(arr >= low_fence) & (arr <= high_fence)]
+    result = sample_stats(arr.tolist())
+    result.update({"q1": q1, "median": median, "q3": q3,
+                   "whisker_low": float(within[0]), "whisker_high": float(within[-1]),
+                   "outliers": arr[(arr < low_fence) | (arr > high_fence)].tolist(),
+                   "rule": "Tukey 1.5*IQR; linear percentile interpolation; raw outliers retained"})
+    return result
+
+
 def _comparison_data(rows, x_col, y_col, group_col):
     """Group rows by (x, group) and return ordered categories plus values."""
     categories = []
@@ -276,7 +345,7 @@ def _comparison_data(rows, x_col, y_col, group_col):
         if group_col:
             # Missing group membership is a visible, documented category rather
             # than a silent reason to remove the observation from the figure.
-            gv = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
+            gv = _group_key(r.get(group_col))
         else:
             gv = None
         yv = r.get(y_col)
@@ -374,11 +443,11 @@ def build_point_comparison(fig_spec: dict):
                 ys.extend(vals)
                 means_x.append(pos)
                 means_y.append(float(np.mean(vals)))
-                stats[f"{c}" + (f"|{g}" if g else "")] = sample_stats(vals)
+                stats[_stat_key(c, g)] = sample_stats(vals)
             if xs:
                 ax.scatter(xs, ys, s=12, alpha=0.65, color=colors[g],
                            edgecolors="white", linewidths=0.3, zorder=3,
-                           label=g if g else None)
+                           label=_display_group(g) if g is not None else None)
             if means_x:
                 ax.scatter(means_x, means_y, marker="_", s=120, linewidths=2,
                            color=colors[g], zorder=4)
@@ -462,21 +531,25 @@ def build_bar_with_error_points(fig_spec: dict):
                     continue
                 used_cats.add(c)
                 st = sample_stats(vals)
-                stats[f"{c}" + (f"|{g}" if g else "")] = st
+                stats[_stat_key(c, g)] = st
                 means.append(st["mean"])
-                errs.append(st[err_key] if st[err_key] is not None else 0.0)
+                errs.append(st[err_key])
                 offset = (si - (n_series - 1) / 2) * bar_w
-                xs_pos.append(cat_positions[c] + offset)
-                # raw points
-                jittered = _jitter(np.full(len(vals), cat_positions[c] + offset),
+                position = cat_positions[c] + offset
+                first_bar = not xs_pos
+                xs_pos.append(position)
+                ax.bar([position], [st["mean"]], width=bar_w,
+                       color=color_of[g], alpha=0.82, zorder=3,
+                       edgecolor="#222222", linewidth=0.25,
+                       label=(_display_group(g) if g is not None and first_bar else None))
+                if st[err_key] is not None:
+                    ax.errorbar([position], [st["mean"]], yerr=[st[err_key]],
+                                fmt="none", ecolor="#222222", capsize=2.5,
+                                elinewidth=0.8, capthick=0.8, zorder=5)
+                jittered = _jitter(np.full(len(vals), position),
                                    seed=stable_seed("bar", g, c))
-                ax.scatter(jittered, vals, s=9, alpha=0.5, color=color_of[g],
-                           edgecolors="none", zorder=4)
-            if xs_pos:
-                ax.bar(xs_pos, means, yerr=errs, width=bar_w, capsize=2.5,
-                       color=color_of[g], alpha=0.85, zorder=3,
-                       error_kw={"elinewidth": 0.8, "capthick": 0.8},
-                       label=(g if g else None))
+                ax.scatter(jittered, vals, s=9, alpha=0.62, color=color_of[g],
+                           edgecolors="#222222", linewidths=0.2, zorder=4)
 
         cats_used = [c for c in categories if c in used_cats]
         ax.set_xticks([cat_positions[c] for c in cats_used])
@@ -499,10 +572,15 @@ def build_bar_with_error_points(fig_spec: dict):
     err_desc = {"sd": "standard deviation (SD)", "se": "standard error of the mean (SEM)",
                 "ci95": "95% confidence interval of the mean"}[err_kind]
     caption = _comparison_caption(fig_spec, stats, f"mean bar + {err_desc}")
+    undefined_errors = [key for key, st in stats.items() if st.get(err_key) is None]
+    if undefined_errors:
+        caption += (" Error bars omitted where undefined (n<2): " +
+                    ", ".join(undefined_errors) + ".")
     if sig_info:
         caption += (" " + (sig_info.get("method_note") or "significance markers shown") + ".")
     return fig, {"stats": stats, "caption": caption,
                  "significance": sig_info,
+                 "undefined_error_groups": undefined_errors,
                  "error_bar": err_kind,
                  "chart_family": "bar_with_error_points",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
@@ -554,7 +632,7 @@ def build_boxplot_points(fig_spec: dict):
                 offset = (si - (len(gvals) - 1) / 2) * bw
                 data.append(vals)
                 positions.append(cat_positions[c] + offset)
-                stats[f"{c}" + (f"|{g}" if g else "")] = sample_stats(vals)
+                stats[_stat_key(c, g)] = _box_statistics(vals)
             bp = ax.boxplot(data, positions=positions, widths=bw * 0.8,
                             patch_artist=True, showfliers=False,
                             medianprops={"color": "#222222", "lw": 1.0},
@@ -593,7 +671,7 @@ def build_boxplot_points(fig_spec: dict):
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
         if gvals != [None]:
             handles = [Patch(facecolor=color_of[g], alpha=0.55, edgecolor=color_of[g],
-                             label=g) for g in gvals]
+                             label=_display_group(g)) for g in gvals]
             ax.legend(handles=handles, title=fig_spec.get("group_label") or "",
                       loc="best")
 
@@ -635,9 +713,28 @@ def _comparison_significance(fig_spec: dict, series: dict, categories: list) -> 
     sig = fig_spec.get("significance")
     if not sig:
         return None
-    if isinstance(sig, (dict, list)):
-        return {"provided": True, "data": sig}
-    # Compute across categories, pooling group values when a group channel exists.
+    if isinstance(sig, (dict, list)) and not (isinstance(sig, dict) and sig.get("compute")):
+        return {"provided": True, "data": sig,
+                "note": "provided significance; values were not recomputed"}
+    ambiguous = []
+    if fig_spec.get("group_col"):
+        ambiguous.append("colour/group strata make a marginal estimand ambiguous")
+    if fig_spec.get("wide_transform"):
+        ambiguous.append("wide repeated measurements may be paired")
+    if fig_spec.get("replicate_aggregation"):
+        ambiguous.append("unit aggregation requires an explicit independence/design statement")
+    design = fig_spec.get("inference_design")
+    design_allows_marginal = (
+        isinstance(design, dict) and design.get("scope") == "marginal" and
+        design.get("independent_observational_units") is True and
+        design.get("pairing", "none") in (None, "none", "unpaired"))
+    if ambiguous and not design_allows_marginal:
+        result = {"method": "not computed", "test": None, "pairs": [],
+                  "reason": "; ".join(ambiguous) +
+                            "; supply a structured marginal independent-unit inference_design "
+                            "or supplied test results",
+                  "design": "ambiguous", "inference_design": design}
+        return {"provided": False, "result": result}
     cat_values = {c: [] for c in categories}
     for gvals in series.values():
         for c, vals in gvals.items():
@@ -645,7 +742,12 @@ def _comparison_significance(fig_spec: dict, series: dict, categories: list) -> 
     groups = {c: v for c, v in cat_values.items() if v}
     if len(groups) < 2:
         return None
-    return {"provided": False, "result": pairwise_significance(groups)}
+    result = pairwise_significance(groups)
+    if design is not None:
+        result["inference_design"] = design
+        result["design_note"] = ("Marginal x-category comparison computed under the explicit "
+                                 "independent-unit, unpaired design declaration.")
+    return {"provided": False, "result": result}
 
 
 def _draw_significance_brackets(ax, fig_spec, series, categories, cat_positions,
@@ -709,135 +811,156 @@ def _layout_notes(n_categories, horizontal, width, height):
 # ---------------------------------------------------------------------------
 
 def build_scatter_with_fit(fig_spec: dict):
+    """Scatter renderer with explicit, separately auditable observation/fit layers."""
     rows = fig_spec["data"]
-    x_col = fig_spec["x_col"]
-    y_col = fig_spec["y_col"]
+    x_col, y_col = fig_spec["x_col"], fig_spec["y_col"]
     group_col = fig_spec.get("group_col")
-    fit_group = bool(fig_spec.get("fit_group"))
+    fit_requested = bool(fig_spec.get("fit"))
+    fit_group = fit_requested and bool(fig_spec.get("fit_group"))
+    show_band = bool(fig_spec.get("confidence_band", True))
 
-    xs, ys = _paired_numeric_values(rows, x_col, y_col)
-    if not xs:
+    overall_x, overall_y = _paired_numeric_values(rows, x_col, y_col)
+    if not overall_x:
         return None, {"error": "no complete finite x/y pairs for scatter"}
 
-    width = fig_spec.get("width_mm", 89.0)
-    height = fig_spec.get("height_mm", 70.0)
-    fs = base_font_size_for(width, height)
-    apply_theme(fig_spec.get("font_family", "DejaVu Sans"))
-    rc_ctx = plt.rc_context({"font.size": fs, "axes.labelsize": fs,
-                             "xtick.labelsize": fs - 1, "ytick.labelsize": fs - 1,
-                             "legend.fontsize": fs - 1})
-
-    xlabel = _axis_label(fig_spec.get("x_label", str(x_col)), fig_spec.get("x_unit"))
-    ylabel = _axis_label(fig_spec.get("y_label", str(y_col)), fig_spec.get("y_unit"))
-
-    # Pairwise-complete per group.
     groups = {}
-    for r in rows:
-        if group_col:
-            g = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
-        else:
-            g = None
-        xv = r.get(x_col)
-        yv = r.get(y_col)
-        if xv is None or yv is None:
-            continue
+    for row in rows:
+        group = _group_key(row.get(group_col)) if group_col else None
         try:
-            xf, yf = float(xv), float(yv)
+            xv, yv = float(row.get(x_col)), float(row.get(y_col))
         except (TypeError, ValueError):
             continue
-        if not (math.isfinite(xf) and math.isfinite(yf)):
-            continue
-        groups.setdefault(g, []).append((xf, yf))
+        if math.isfinite(xv) and math.isfinite(yv):
+            groups.setdefault(group, []).append((xv, yv))
 
-    gvals = sorted(set(k for k in groups.keys() if k is not None))
-    if group_col and gvals:
+    gvals = sorted(groups, key=lambda g: (g == MISSING_GROUP, _display_group(g)))
+    if group_col:
         colors = grayscale_ordered_colors(gvals)
         markers = ["o", "s", "^", "D", "v", "<", ">", "P"]
-        marker_of = {g: markers[i % len(markers)] for i, g in enumerate(gvals)}
+        linestyles = ["-", "--", "-.", ":", (0, (4, 1, 1, 1)), (0, (5, 2)),
+                      (0, (1, 1)), (0, (3, 1, 1, 1, 1, 1))]
+        marker_of = {g: markers[i] if i < len(markers) else "o" for i, g in enumerate(gvals)}
+        linestyle_of = {g: linestyles[i] if i < len(linestyles) else "-" for i, g in enumerate(gvals)}
     else:
-        gvals = [None]
         colors = {None: "#0072B2"}
-        marker_of = {None: "o"}
+        marker_of, linestyle_of = {None: "o"}, {None: "-"}
 
-    overall_x = [p[0] for g in gvals for p in groups.get(g, [])]
-    overall_y = [p[1] for g in gvals for p in groups.get(g, [])]
-    overall_fit = ols_fit(overall_x, overall_y) if len(overall_x) >= 2 else {"n": 0}
-    overall_corr = pearson_r(overall_x, overall_y) if len(overall_x) >= 3 else {"n": len(overall_x)}
+    overall_corr = pearson_r(overall_x, overall_y)
+    overall_fit = ols_fit(overall_x, overall_y) if fit_requested and not fit_group else None
+    overall_band = (confidence_band(overall_x, overall_y, overall_fit)
+                    if overall_fit and show_band else None)
+    per_group = []
+    layers = []
+    for group in gvals:
+        points = groups[group]
+        gx, gy = [p[0] for p in points], [p[1] for p in points]
+        gf = ols_fit(gx, gy) if fit_group else None
+        band = confidence_band(gx, gy, gf) if gf and show_band else None
+        record = {"group": _display_group(group), "is_missing": group == MISSING_GROUP,
+                  "n": len(points), "pearson": pearson_r(gx, gy), "fit": gf,
+                  "confidence_band": band}
+        if group_col:
+            per_group.append(record)
+        layers.append({"kind": "raw_points", "group": record["group"], "n": len(points)})
+        if fit_group:
+            layers.append({"kind": "ols_fit", "group": record["group"],
+                           "n": len(points), "defined": bool(gf and gf.get("slope") is not None),
+                           "band_defined": bool(band and band.get("lower"))})
 
-    with rc_ctx:
+    width, height = fig_spec.get("width_mm", 89.0), fig_spec.get("height_mm", 70.0)
+    fs = base_font_size_for(width, height)
+    apply_theme(fig_spec.get("font_family", "DejaVu Sans"))
+    xlabel = _axis_label(fig_spec.get("x_label", str(x_col)), fig_spec.get("x_unit"))
+    ylabel = _axis_label(fig_spec.get("y_label", str(y_col)), fig_spec.get("y_unit"))
+    with plt.rc_context({"font.size": fs, "axes.labelsize": fs,
+                         "xtick.labelsize": fs - 1, "ytick.labelsize": fs - 1,
+                         "legend.fontsize": fs - 1}):
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
-
-        if not fit_group:
-            band = confidence_band(overall_x, overall_y, overall_fit)
-            if band.get("lower"):
+        if overall_fit is not None:
+            band = overall_band
+            if band and band.get("lower"):
                 ax.fill_between(band["xs"], band["lower"], band["upper"],
                                 color="#555555", alpha=0.18, linewidth=0, zorder=1)
-            if overall_fit.get("slope") is not None:
-                if band.get("xs"):
-                    line_x, line_y = band["xs"], band["mean"]
-                else:
-                    line_x = np.linspace(min(overall_x), max(overall_x), 100).tolist()
-                    line_y = (overall_fit["slope"] * np.asarray(line_x) +
-                              overall_fit["intercept"]).tolist()
-                ax.plot(line_x, line_y, color="#222222", lw=1.2, zorder=2)
-
-        for g in gvals:
-            pts = groups.get(g, [])
-            if not pts:
-                continue
-            gx = [p[0] for p in pts]
-            gy = [p[1] for p in pts]
-            ax.scatter(gx, gy, s=14, alpha=0.75, color=colors[g],
-                       marker=marker_of[g], edgecolors="white", linewidths=0.4,
-                       zorder=3, label=(g if g else None))
+            _draw_ols(ax, overall_x, overall_y, overall_fit, band, "#222222", "-")
+            layers.append({"kind": "ols_fit", "group": None, "n": len(overall_x),
+                           "defined": overall_fit.get("slope") is not None,
+                           "band_defined": bool(band and band.get("lower"))})
+        for index, group in enumerate(gvals):
+            points = groups[group]
+            gx, gy = [p[0] for p in points], [p[1] for p in points]
+            ax.scatter(gx, gy, s=15, alpha=0.82, color=colors[group],
+                       marker=marker_of[group], edgecolors="#222222", linewidths=0.28,
+                       zorder=3, label=_display_group(group) if group_col else None)
             if fit_group:
-                gf = ols_fit(gx, gy)
-                band = confidence_band(gx, gy, gf)
-                if band.get("lower"):
+                record = per_group[index]
+                gf, band = record["fit"], record["confidence_band"]
+                if band and band.get("lower"):
                     ax.fill_between(band["xs"], band["lower"], band["upper"],
-                                    color=colors[g], alpha=0.15, linewidth=0, zorder=1)
-                if gf.get("slope") is not None:
-                    if band.get("xs"):
-                        line_x, line_y = band["xs"], band["mean"]
-                    else:
-                        line_x = np.linspace(min(gx), max(gx), 100).tolist()
-                        line_y = (gf["slope"] * np.asarray(line_x) + gf["intercept"]).tolist()
-                    ax.plot(line_x, line_y, color=colors[g], lw=1.2, zorder=2)
-
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel(ylabel)
+                                    color=colors[group], alpha=0.14, linewidth=0, zorder=1)
+                if gf:
+                    _draw_ols(ax, gx, gy, gf, band, colors[group], linestyle_of[group])
         _finalize_axes(ax, xlabel, ylabel, fig_spec.get("title"), fig_spec.get("panel"))
-        if gvals != [None]:
-            ax.legend(title=fig_spec.get("group_label") or "", loc="best")
+        if group_col:
+            ax.legend(title=fig_spec.get("group_label") or group_col, loc="best")
 
-    stats = {"overall_fit": overall_fit, "overall_pearson": overall_corr,
-             "per_group": {g: {"fit": ols_fit(*zip(*groups[g])), "pearson": pearson_r(*zip(*groups[g]))}
-                           for g in gvals if len(groups[g]) >= 3}}
-    caption = _scatter_caption(fig_spec, overall_corr, overall_fit, fit_group)
-    return fig, {"stats": stats, "caption": caption, "chart_family": "scatter_with_fit",
-                 "layout_adjustment": []}
+    stats = {"n_complete_pairs": len(overall_x), "overall_pearson": overall_corr,
+             "overall_fit": overall_fit, "overall_confidence_band": overall_band,
+             "fit_requested": fit_requested,
+             "fit_scope": "group" if fit_group else ("overall" if fit_requested else "none"),
+             "per_group": per_group}
+    caption = _scatter_caption(fig_spec, stats)
+    family = "scatter_with_fit" if fit_requested else "scatter"
+    return fig, {"stats": stats, "caption": caption, "chart_family": family,
+                 "layers": layers, "layout_adjustment": []}
 
 
-def _scatter_caption(fig_spec, corr, fit, fit_group):
-    parts = [fig_spec.get("figure_id", ""), "scatter plot."]
-    y_label = _axis_label(fig_spec.get("y_label") or fig_spec.get("y_col"),
-                          fig_spec.get("y_unit"))
-    x_label = _axis_label(fig_spec.get("x_label") or fig_spec.get("x_col"),
-                          fig_spec.get("x_unit"))
-    parts.append(f"{y_label} versus {x_label}.")
+def _draw_ols(ax, xs, ys, fit, band, color, linestyle):
+    if fit.get("slope") is None:
+        return
+    if band and band.get("xs"):
+        line_x, line_y = band["xs"], band["mean"]
+    else:
+        line_x = np.linspace(min(xs), max(xs), 100).tolist()
+        line_y = (fit["slope"] * np.asarray(line_x) + fit["intercept"]).tolist()
+    ax.plot(line_x, line_y, color=color, lw=1.2, ls=linestyle, zorder=2)
+
+
+def _scatter_caption(fig_spec, stats):
+    y_label = _axis_label(fig_spec.get("y_label") or fig_spec.get("y_col"), fig_spec.get("y_unit"))
+    x_label = _axis_label(fig_spec.get("x_label") or fig_spec.get("x_col"), fig_spec.get("x_unit"))
+    parts = [fig_spec.get("figure_id", ""), "scatter plot.",
+             f"{y_label} versus {x_label}; complete pairs n = {stats['n_complete_pairs']}."]
+    corr = stats["overall_pearson"]
+    if corr.get("r") is not None:
+        parts.append(f"Pooled Pearson r = {corr['r']:.4f}, p = {corr['p']:.3g} (supplementary).")
     if fig_spec.get("group_col"):
         parts.append(f"Colour and marker encode {fig_spec.get('group_label') or fig_spec.get('group_col')}.")
-    if corr and corr.get("r") is not None:
-        parts.append(f"Pearson r = {corr['r']:.3f} (n = {corr['n']}); "
-                     f"OLS slope = {fit['slope']:.3g}, intercept = {fit['intercept']:.3g}, "
-                     f"R^2 = {fit['r2']:.3f}." if fit.get('slope') is not None else "")
-    if fit and fit.get("n", 0) <= 2:
-        parts.append("Two-point OLS only; a 95% confidence band is undefined (df=0).")
-    elif fit_group:
-        parts.append("Fitted per group (OLS with 95% mean-confidence band where df>0).")
+    if stats["fit_scope"] == "overall":
+        fit = stats["overall_fit"]
+        if fit.get("slope") is not None:
+            r2_text = f"{fit['r2']:.4f}" if fit.get("r2") is not None else "undefined"
+            parts.append(f"Overall OLS: slope = {fit['slope']:.4g}, intercept = "
+                         f"{fit['intercept']:.4g}, R^2 = {r2_text}; 95% mean-confidence "
+                         "band shown where residual df>0.")
+        if fit.get("n", 0) <= 2:
+            parts.append("The confidence band is undefined for n<=2.")
+    elif stats["fit_scope"] == "group":
+        parts.append("Within-group OLS lines and 95% mean-confidence bands (where df>0):")
+        for record in stats["per_group"]:
+            fit, corr_g = record["fit"], record["pearson"]
+            text = f"{record['group']}: n={record['n']}"
+            if corr_g.get("r") is not None:
+                text += f", r={corr_g['r']:.4f}"
+            if fit and fit.get("slope") is not None:
+                r2_text = f"{fit['r2']:.4f}" if fit.get("r2") is not None else "undefined"
+                text += (f", slope={fit['slope']:.4g}, intercept={fit['intercept']:.4g}, "
+                         f"R^2={r2_text}")
+                if record["n"] <= 2:
+                    text += ", band undefined"
+            parts.append(text + ".")
     else:
-        parts.append("Fitted overall (OLS with 95% mean-confidence band).")
+        parts.append("No regression line was requested; observations are shown without an implicit linear model.")
     return " ".join(parts)
 
 
@@ -892,8 +1015,14 @@ def build_correlation_heatmap(fig_spec: dict):
         short_names.append(short)
 
     width = fig_spec.get("width_mm", 89.0)
-    # Grow canvas with number of variables.
-    height = min(220.0, max(60.0, n * 9.0 + 18.0))
+    if not fig_spec.get("width_explicit") and n > 6:
+        width = 183.0
+    height = (fig_spec.get("height_mm", 70.0) if fig_spec.get("height_explicit")
+              else min(240.0, max(70.0, n * 10.0 + 24.0)))
+    use_keys = n > 10 and width < 140.0
+    display_names = [f"V{i + 1}" for i in range(n)] if use_keys else short_names
+    label_key = [{"key": display_names[i], "column": variables[i], "label": short_names[i]}
+                 for i in range(n)]
     fs = base_font_size_for(width, height)
     apply_theme(fig_spec.get("font_family", "DejaVu Sans"))
     rc_ctx = plt.rc_context({"font.size": fs, "axes.labelsize": fs,
@@ -903,24 +1032,30 @@ def build_correlation_heatmap(fig_spec: dict):
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
         masked = np.ma.masked_invalid(mat)
-        im = ax.imshow(masked, cmap=DIVERGING_CMAP, vmin=-1.0, vmax=1.0,
+        cmap = DIVERGING_CMAP.copy()
+        cmap.set_bad("#C7C7C7", 1.0)  # undefined is visibly different from r=0
+        im = ax.imshow(masked, cmap=cmap, vmin=-1.0, vmax=1.0,
                        aspect="equal", interpolation="nearest")
         ax.set_xticks(range(n))
         ax.set_yticks(range(n))
-        rot = 45 if n <= 10 else 90
-        ax.set_xticklabels(short_names, rotation=rot, ha="right" if rot == 45 else "center")
-        ax.set_yticklabels(short_names)
-        # Cell values only when there is room.
-        annotate = n <= 12
+        rot = 45 if n <= 8 else 90
+        ax.set_xticklabels(display_names, rotation=rot, ha="right" if rot == 45 else "center")
+        ax.set_yticklabels(display_names)
+        annotate = n <= 16
         for i in range(n):
             for j in range(n):
-                v = mat[i, j]
-                if np.isnan(v):
+                value = mat[i, j]
+                if np.isnan(value):
+                    ax.text(j, i, "NA", ha="center", va="center",
+                            fontsize=max(6.0, fs - 1), color="#333333")
                     continue
                 if annotate:
-                    ax.text(j, i, f"{v:.2f}", ha="center", va="center",
-                            fontsize=max(5.0, fs - 2),
-                            color="#111111" if abs(v) < 0.6 else "#ffffff")
+                    rgba = cmap((value + 1.0) / 2.0)
+                    hex_color = "#" + "".join(f"{int(round(c * 255)):02X}" for c in rgba[:3])
+                    text_color = "#111111" if contrast_ratio("#111111", hex_color) >= \
+                        contrast_ratio("#FFFFFF", hex_color) else "#FFFFFF"
+                    ax.text(j, i, f"{value:.2f}", ha="center", va="center",
+                            fontsize=max(6.0, fs - 1), color=text_color)
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.set_label("Pearson r", fontsize=fs)
         cbar.ax.tick_params(labelsize=fs - 1)
@@ -929,26 +1064,41 @@ def build_correlation_heatmap(fig_spec: dict):
             ax.set_title(f"({fig_spec.get('panel')}) {title}".strip() if fig_spec.get("panel")
                          else title, loc="left", fontweight="bold")
 
-    caption = (f"{fig_spec.get('figure_id', '')} Pearson correlation matrix over "
-               f"{n} variables; pairwise-complete n; colour scale fixed to [-1, 1]. "
-               "Constant variables or variable pairs with <3 complete observations "
-               "are left blank (not zero).")
-    # Store the matrix and sample sizes for validation.
     matrix_records = []
     for i in range(n):
         for j in range(i + 1, n):
-            r = mat[i, j]
+            value = mat[i, j]
             pc = pair_stats[(i, j)]
             matrix_records.append({"x": variables[i], "y": variables[j],
-                                   "r": (float(r) if not np.isnan(r) else None),
+                                   "x_label": short_names[i], "y_label": short_names[j],
+                                   "display_x": display_names[i], "display_y": display_names[j],
+                                   "r": (float(value) if not np.isnan(value) else None),
                                    "n": pc.get("n"), "p": pc.get("p"),
                                    "reason": pc.get("reason")})
+    ns = [record["n"] for record in matrix_records if record["n"] is not None]
+    n_text = f"n={ns[0]} for all {len(ns)} pairs" if ns and len(set(ns)) == 1 else \
+        f"pairwise n range={min(ns)}–{max(ns)}" if ns else "no defined pair n"
+    caption = (f"{fig_spec.get('figure_id', '')} Pearson correlation matrix over {n} "
+               f"variables ({len(matrix_records)} unique pairs; {n_text}); colour scale fixed "
+               "to [-1, 1]. Grey NA cells denote constant/insufficient data, not zero. "
+               "Full n/r/p values and label keys are supplied in the correlation table.")
+    if use_keys:
+        caption += " Keys: " + "; ".join(f"{x['key']}={x['label']}" for x in label_key) + "."
+    diagonal = [{"variable": variables[i], "n": pair_stats[(i, i)].get("n"),
+                 "r": pair_stats[(i, i)].get("r"), "reason": pair_stats[(i, i)].get("reason")}
+                for i in range(n)]
+    undefined_count = int(np.isnan(mat).sum())
     return fig, {"stats": {"matrix": {v: {variables[j]: (None if np.isnan(mat[i, j]) else float(mat[i, j]))
                                           for j in range(n)} for i, v in enumerate(variables)},
-                           "records": matrix_records},
+                           "records": matrix_records, "diagonal": diagonal,
+                           "variables": variables, "label_key": label_key,
+                           "n_min": min(ns) if ns else None, "n_max": max(ns) if ns else None},
+                 "layers": [{"kind": "heatmap_cells", "defined": int(n * n - undefined_count),
+                             "undefined": undefined_count}],
                  "caption": caption, "chart_family": "correlation_heatmap",
-                 "layout_adjustment": [f"heatmap: {n} variables; canvas height {height:.1f} mm; "
-                                       f"cell values {'shown' if annotate else 'omitted (too many)'}"]}
+                 "layout_adjustment": [f"heatmap: {n} variables; fixed canvas {width:.1f}×{height:.1f} mm; "
+                                       f"cell values {'shown' if annotate else 'omitted; companion table supplied'}; "
+                                       f"label keys {'used' if use_keys else 'not needed'}"]}
 
 
 # ---------------------------------------------------------------------------
@@ -980,7 +1130,7 @@ def build_line_series(fig_spec: dict):
                 continue
             # matplotlib dates are days since 0001-01-01, not epoch seconds.
             import datetime as _dtm
-            xf = _mdates.date2num(_dtm.datetime.fromtimestamp(epoch))
+            xf = _mdates.date2num(_dtm.datetime.fromtimestamp(epoch, _dtm.timezone.utc))
             x_iso = str(xv)
         else:
             try:
@@ -992,7 +1142,7 @@ def build_line_series(fig_spec: dict):
             x_iso = None
         group_value = None
         if group_col:
-            group_value = str(r.get(group_col)) if r.get(group_col) is not None else "Missing"
+            group_value = _group_key(r.get(group_col))
         pts.append((xf, yf, group_value, x_iso))
 
     if not pts:
@@ -1019,22 +1169,32 @@ def build_line_series(fig_spec: dict):
     else:
         gvals = [None]
         colors = {None: "#0072B2"}
+    marker_cycle = ["o", "s", "^", "D", "v", "<", ">", "P"]
+    line_cycle = ["-", "--", "-.", ":", (0, (4, 1, 1, 1)), (0, (5, 2)),
+                  (0, (1, 1)), (0, (3, 1, 1, 1, 1, 1))]
 
+    trend_records = []
     with rc_ctx:
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
-        for g in gvals:
+        for gi, g in enumerate(gvals):
             gpts = groups[g]
             gx = [p[0] for p in gpts]
             gy = [p[1] for p in gpts]
-            ax.scatter(gx, gy, s=12, alpha=0.7, color=colors[g], zorder=3,
-                       edgecolors="white", linewidths=0.3, label=(g if g else None))
+            ax.scatter(gx, gy, s=12, alpha=0.76, color=colors[g], zorder=3,
+                       marker=marker_cycle[gi] if gi < len(marker_cycle) else "o",
+                       edgecolors="#222222", linewidths=0.25,
+                       label=(_display_group(g) if g is not None else None))
             uniq = {}
             for x, y in gpts:
                 uniq.setdefault(x, []).append(y)
             ux = sorted(uniq.keys())
             uy = [float(np.mean(uniq[x])) for x in ux]
-            ax.plot(ux, uy, color=colors[g], lw=1.2, zorder=2)
+            for x, y_mean in zip(ux, uy):
+                trend_records.append({"group": _display_group(g) if g is not None else None,
+                                      "x": x, "mean_y": y_mean, "n": len(uniq[x])})
+            ax.plot(ux, uy, color=colors[g], lw=1.2,
+                    ls=line_cycle[gi] if gi < len(line_cycle) else "-", zorder=2)
         if x_is_datetime:
             _format_datetime_axis(ax, pts, width)
         ax.set_xlabel(xlabel)
@@ -1044,7 +1204,9 @@ def build_line_series(fig_spec: dict):
             ax.legend(title=fig_spec.get("group_label") or "", loc="best")
 
     stats = {"n_points": len(pts), "x_min": pts[0][0], "x_max": pts[-1][0],
-             "x_is_datetime": x_is_datetime}
+             "x_is_datetime": x_is_datetime, "trend_records": trend_records,
+             "group_n": {_display_group(g) if g is not None else "overall": len(groups[g])
+                         for g in gvals}}
     if x_is_datetime:
         stats["x_min_iso"] = pts[0][3]
         stats["x_max_iso"] = pts[-1][3]
@@ -1052,6 +1214,8 @@ def build_line_series(fig_spec: dict):
                f"points sorted by {x_col}; repeated x values are shown as their mean trend "
                f"with the raw points retained (n = {len(pts)}).")
     return fig, {"stats": stats, "caption": caption, "chart_family": "line_series",
+                 "layers": [{"kind": "raw_points", "n": len(pts)},
+                            {"kind": "repeated_x_mean_line", "n": len(trend_records)}],
                  "layout_adjustment": []}
 
 
@@ -1098,7 +1262,8 @@ def build_histogram(fig_spec: dict):
     if len(values) > 1 and max(values) > min(values):
         bin_edges = np.linspace(min(values), max(values), n_bins + 1)
     else:
-        bin_edges = n_bins
+        center = float(values[0])
+        bin_edges = np.linspace(center - 0.5, center + 0.5, n_bins + 1)
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)
     fs = base_font_size_for(width, height)
@@ -1109,34 +1274,49 @@ def build_histogram(fig_spec: dict):
 
     xlabel = _axis_label(fig_spec.get("x_label", str(x_col)), fig_spec.get("x_unit"))
 
+    hist_records = []
+    hatches = ["", "//", "xx", "\\\\", "..", "++", "--", "oo"]
     with rc_ctx:
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
         if group_col:
-            gvals = sorted(set(str(r.get(group_col)) if r.get(group_col) is not None
-                               else "Missing" for r in rows))
+            gvals = sorted({_group_key(r.get(group_col)) for r in rows},
+                           key=lambda g: (g == MISSING_GROUP, _display_group(g)))
             colors = grayscale_ordered_colors(gvals)
-            for g in gvals:
+            for gi, g in enumerate(gvals):
                 gvals_num = _numeric_values(
-                    [r for r in rows if (str(r.get(group_col))
-                     if r.get(group_col) is not None else "Missing") == g], x_col)
+                    [r for r in rows if _group_key(r.get(group_col)) == g], x_col)
                 if gvals_num:
-                    ax.hist(gvals_num, bins=bin_edges, alpha=0.5, color=colors[g],
-                            label=g, edgecolor="white", linewidth=0.4)
-            ax.legend(title=fig_spec.get("group_label") or "", loc="best")
+                    counts, _ = np.histogram(gvals_num, bins=bin_edges)
+                    ax.hist(gvals_num, bins=bin_edges, alpha=0.48, color=colors[g],
+                            label=_display_group(g), edgecolor="#222222", linewidth=0.3,
+                            hatch=hatches[gi] if gi < len(hatches) else "")
+                    for bi, count in enumerate(counts):
+                        hist_records.append({"group": _display_group(g), "bin": bi,
+                                             "left": float(bin_edges[bi]),
+                                             "right": float(bin_edges[bi + 1]),
+                                             "count": int(count), "n": len(gvals_num)})
+            ax.legend(title=fig_spec.get("group_label") or group_col, loc="best")
         else:
-            ax.hist(values, bins=bin_edges, alpha=0.8, color="#0072B2",
-                    edgecolor="white", linewidth=0.4)
+            counts, _ = np.histogram(values, bins=bin_edges)
+            ax.hist(values, bins=bin_edges, alpha=0.82, color="#0072B2",
+                    edgecolor="#222222", linewidth=0.3)
+            for bi, count in enumerate(counts):
+                hist_records.append({"group": "overall", "bin": bi,
+                                     "left": float(bin_edges[bi]),
+                                     "right": float(bin_edges[bi + 1]),
+                                     "count": int(count), "n": len(values)})
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Count")
         _finalize_axes(ax, xlabel, "Count", fig_spec.get("title"), fig_spec.get("panel"))
 
-    caption = (f"{fig_spec.get('figure_id', '')} histogram of {xlabel} "
-               f"(Sturges bins, n = {len(values)}).")
-    return fig, {"stats": {"n": len(values), "bins": n_bins,
-                           "bin_edges": (bin_edges.tolist() if hasattr(bin_edges, "tolist")
-                                         else bin_edges),
+    caption = (f"{fig_spec.get('figure_id', '')} histogram of {xlabel}; shared Sturges bins, "
+               f"n = {len(values)}, bin count = {len(bin_edges) - 1}. Per-group bin counts "
+               "and edges are supplied in the statistics table.")
+    return fig, {"stats": {"n": len(values), "bins": len(bin_edges) - 1,
+                           "bin_edges": bin_edges.tolist(), "hist_records": hist_records,
                            **sample_stats(values)},
+                 "layers": [{"kind": "histogram_bins", "n": len(hist_records)}],
                  "caption": caption, "chart_family": "histogram",
                  "layout_adjustment": []}
 
@@ -1158,20 +1338,30 @@ def build_stacked_bar(fig_spec: dict):
             categories.append(str(v))
     comps = []
     for r in rows:
-        v = r.get(comp_col) if comp_col else None
-        if v is not None and str(v) not in comps:
-            comps.append(str(v))
+        value = _group_key(r.get(comp_col)) if comp_col else None
+        if comp_col and value not in comps:
+            comps.append(value)
     if not categories or not comps or comp_col is None:
         return None, {"error": "stacked bars need non-empty whole and component columns"}
+    display_counts = {}
+    for component in comps:
+        display = _display_group(component)
+        display_counts[display] = display_counts.get(display, 0) + 1
+    comp_labels = {}
+    for component in comps:
+        display = _display_group(component)
+        comp_labels[component] = (f"{display} [null]" if component == MISSING_GROUP
+                                  else f"{display} [value]") if display_counts[display] > 1 else display
 
     table = {c: {g: 0.0 for g in comps} for c in categories}
+    observed = {c: {g: False for g in comps} for c in categories}
     counts = {c: 0 for c in categories}
     excluded = []
     for row_index, r in enumerate(rows):
         c = str(r.get(x_col)) if r.get(x_col) is not None else None
-        g = str(r.get(comp_col)) if comp_col and r.get(comp_col) is not None else None
-        if c is None or g is None:
-            excluded.append({"row_index": row_index, "reason": "missing category or component"})
+        g = _group_key(r.get(comp_col))
+        if c is None:
+            excluded.append({"row_index": row_index, "reason": "missing whole/category"})
             continue
         try:
             if r.get(y_col) is None:
@@ -1183,7 +1373,11 @@ def build_stacked_bar(fig_spec: dict):
         if not math.isfinite(val):
             excluded.append({"row_index": row_index, "reason": "non-finite numeric value"})
             continue
+        if val < 0:
+            return None, {"error": "negative components are invalid for stacked composition",
+                          "row_index": row_index, "value": val}
         table[c][g] += val
+        observed[c][g] = True
         counts[c] += 1
     if sum(counts.values()) == 0:
         return None, {"error": "no finite stacked-bar observations", "excluded": excluded}
@@ -1197,6 +1391,18 @@ def build_stacked_bar(fig_spec: dict):
             total = sum(table[c].values())
             plot_table[c] = {g: (table[c][g] / total if total > 0 else None)
                              for g in comps}
+    cell_states = [{"category": c, "component": comp_labels[g],
+                    "source_component": None if g == MISSING_GROUP else str(g),
+                    "is_missing": g == MISSING_GROUP,
+                    "state": ("unobserved" if not observed[c][g] else
+                              "true_zero" if table[c][g] == 0 else "observed"),
+                    "raw_sum": table[c][g],
+                    "plotted_value": plot_table[c][g]}
+                   for c in categories for g in comps]
+    display_table = {c: {comp_labels[g]: plot_table[c][g] for g in comps}
+                     for c in categories}
+    display_raw = {c: {comp_labels[g]: table[c][g] for g in comps}
+                   for c in categories}
 
     width = fig_spec.get("width_mm", 89.0)
     height = fig_spec.get("height_mm", 70.0)
@@ -1216,12 +1422,17 @@ def build_stacked_bar(fig_spec: dict):
     with rc_ctx:
         fig = _new_figure(width, height, fs)
         ax = fig.add_subplot(111)
+        undefined_categories = [c for c in categories
+                                if all(plot_table[c][g] is None for g in comps)]
+        for c in undefined_categories:
+            ax.bar([c], [1.0], color="#E0E0E0", edgecolor="#777777", linewidth=0.3)
+            ax.text(c, 0.5, "NA", ha="center", va="center", color="#333333")
         bottoms = np.zeros(len(categories))
         for ci, comp in enumerate(comps):
             vals = [(plot_table[c][comp] if plot_table[c][comp] is not None else 0.0)
                     for c in categories]
             ax.bar(categories, vals, bottom=bottoms, color=colors[ci],
-                   label=comp, alpha=0.85, edgecolor="white", linewidth=0.3)
+                   label=comp_labels[comp], alpha=0.85, edgecolor="white", linewidth=0.3)
             bottoms += np.array(vals)
         if normalize:
             ax.set_ylim(0, 1)
@@ -1239,9 +1450,11 @@ def build_stacked_bar(fig_spec: dict):
                 "Totals are the sum of stacked segments.") +
                (f" Excluded rows: {len(excluded)} (missing or non-finite values are not zero-imputed)."
                 if excluded else ""))
-    return fig, {"stats": {"table": plot_table, "raw_sums": table,
+    return fig, {"stats": {"table": display_table, "raw_sums": display_raw,
                            "normalized": normalize, "n_per_category": counts,
-                           "excluded": excluded},
+                           "excluded": excluded, "cell_states": cell_states,
+                           "undefined_categories": undefined_categories},
+                 "layers": [{"kind": "stacked_segments", "n": len(cell_states)}],
                  "caption": caption, "chart_family": "stacked_bar",
                  "layout_adjustment": _layout_notes(len(categories), horizontal, width, height)}
 
@@ -1254,9 +1467,11 @@ def build_category_count(fig_spec: dict):
     rows = fig_spec["data"]
     x_col = fig_spec["x_col"] or fig_spec.get("y_col")
     counts = {}
+    missing = 0
     for r in rows:
         v = r.get(x_col)
         if v is None:
+            missing += 1
             continue
         counts[str(v)] = counts.get(str(v), 0) + 1
     items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -1288,7 +1503,11 @@ def build_category_count(fig_spec: dict):
 
     caption = (f"{fig_spec.get('figure_id', '')} category counts of {xlabel}, "
                f"sorted descending (n = {sum(vals)}).")
-    return fig, {"stats": {"counts": dict(items), "n_total": sum(vals)},
+    if missing:
+        caption += f" Missing category values excluded and counted separately: {missing}."
+    return fig, {"stats": {"counts": dict(items), "n_total": sum(vals),
+                           "missing_excluded": missing},
+                 "layers": [{"kind": "category_bars", "n": len(items)}],
                  "caption": caption, "chart_family": "category_count",
                  "layout_adjustment": _layout_notes(len(items), True, width, height)}
 
@@ -1303,6 +1522,7 @@ _BUILDERS = {
     "bar_with_error_points": build_bar_with_error_points,
     "boxplot_points": build_boxplot_points,
     "scatter_with_fit": build_scatter_with_fit,
+    "scatter": build_scatter_with_fit,
     "correlation_heatmap": build_correlation_heatmap,
     "line_series": build_line_series,
     "histogram": build_histogram,

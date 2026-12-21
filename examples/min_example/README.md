@@ -16,6 +16,7 @@ python3 -B scripts/validate_figures.py --result /tmp/figure-demo/result.json
 ```
 
 Expected: three figures `F1` (bar + SEM + raw points), `F2` (scatter + per-group
-fit + 95% band), `F3` (4×4 correlation heatmap), each exported as PDF/PNG/SVG,
-with `result.json` reporting `status.overall = "complete"` and byte-identical
-re-runs.
+fit + 95% band), and `F3` (4×4 correlation heatmap), each exported as fixed-size
+PDF/PNG/SVG, with `result.json` reporting `status.overall = "complete"`. The
+output includes per-figure statistics TSVs, `captions.md`, a complete artifact
+manifest, and relocatable replay inputs. Figure bytes are identical on re-runs.

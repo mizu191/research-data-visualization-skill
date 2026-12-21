@@ -1,46 +1,46 @@
 # research-data-visualization
 
-A publication-grade scientific data visualization skill for the Agentic Science
+A publication-grade scientific data visualization Skill for the Agentic Science
 Playground challenge **科研数据可视化** (`challenge-9562cc8d`).
 
 ## What it does
 
-Turns a research data table (CSV / TSV / JSON inline / SQLite) and a figure
-request into publication-ready figures — comparison, correlation, trend,
-distribution, composition, category counts, and correlation heatmaps — with:
+Turns CSV / TSV / JSON / inline / SQLite data and a figure request into verified
+comparison, correlation, trend, distribution, composition, count, and heatmap
+figures:
 
-- explicit data cleaning (missing / non-finite / declared sentinels and missing
-  markers / duplicates are recorded, never silently dropped; numeric sentinels
-  such as `-999` also match `-999.0`);
+- exact column/dictionary/task-based analysis plans without first-column guessing;
+- recorded cleaning, source-row lineage, observational-unit aggregation, compatible
+  wide-to-long conversion, datetime axes, and read-only SQLite SELECT/WITH queries;
 - purpose × data-type chart routing with rejected alternatives;
-- documented statistics: descriptive stats with exact t quantiles, pairwise-complete
-  Pearson r with p, OLS with a 95% CI band when df>0, and — only when requested —
-  Welch / ANOVA / tie-corrected Kruskal-Wallis with Welch or Mann-Whitney post-hoc
-  tests and Holm-adjusted significance labels;
-- colour-blind-safe (Okabe-Ito) and grayscale-ordered encoding;
-- full axis/unit/error-bar/caption annotation, plus an explicit per-figure
-  `chart_elements` completeness record;
-- design-aware technical-replicate aggregation, explicit wide-to-long comparison,
-  datetime axes, and SQLite SELECT/WITH queries;
-- journal-grade export: embedded-font PDF + ≥300 dpi PNG + editable SVG, checked
-  against actual file bytes;
-- reproducible evidence: source snapshot, exact renderer-input TSV and original-row
-  lineage, code snapshot, hashes, versions, and independent numerical rechecks;
-- a structured `result.json` that keeps `case_id` and every `output_contract`
-  field, honors declared types, and reports unmet fields/failures honestly.
+- raw-only scatter by default, explicit pooled or per-group OLS layers, and
+  per-group n/r/slope/intercept/R² with correctly undefined small-df bands;
+- Welch / ANOVA / tie-corrected Kruskal–Wallis, Welch or Dunn pooled-rank post-hoc
+  tests, Holm-adjusted labels, and explicit refusal of ambiguous automatic inference;
+- redundant visual channels, visible missing groups, grey heatmap NA cells, and
+  measured text/font/glyph/layout/artist QA;
+- fixed-canvas embedded-font PDF, ≥300 dpi PNG, and editable SVG with actual hash,
+  CRC, MediaBox, physical-size, and expected-text checks;
+- independent numerical reconstruction for every chart family, per-figure
+  statistics TSVs, captions, code snapshots, and a complete artifact manifest;
+- relocatable replay from delivered inputs, including preserved SQLite query
+  provenance and validation that cannot fall back to the original output path;
+- a structured `result.json` preserving every declared output-contract field and
+  honestly rejecting unresolved columns, unmet requests, or incomplete QA.
 
 ## Layout
 
-- `SKILL.md` — the skill entry point (frontmatter + workflow + rules).
+- `SKILL.md` — Skill entry point, workflow, and decision rules.
 - `scripts/pipeline.py` — deterministic end-to-end pipeline.
-- `scripts/vizkit.py`, `scripts/dataio.py`, `scripts/plotting.py` — helpers.
-- `scripts/validate.py`, `scripts/validate_figures.py` — self-checks.
-- `scripts/test_pipeline.py` — regression suite (73 numerical, contract, edge-case
-  and byte-reproducibility checks).
-- `references/` — output contract, chart selection, encoding, export,
-  statistical methods.
-- `examples/min_example/` — a synthetic 24-row example (not a formal case result).
-- `SUBMISSION.md` — task/work/effect statement.
+- `scripts/analysis_plan.py`, `dataio.py`, `plotting.py`, `vizkit.py` — planning,
+  input/lineage, rendering, and statistical implementations.
+- `scripts/visual_qa.py` — measured layout, glyph, colour, and artist audit.
+- `scripts/validate.py`, `validate_figures.py` — strict result and publication-file checks.
+- `scripts/test_pipeline.py` — 111 regression checks, including same-output and
+  relocated replay.
+- `references/` — output contract, chart selection, encoding, export, and statistics.
+- `examples/min_example/` — a synthetic 24-row example, not a formal case result.
+- `SUBMISSION.md` — task and implementation statement.
 
 ## Run
 
@@ -49,10 +49,21 @@ python3 -B scripts/pipeline.py \
   --case /input/case.json --task /input/task.md --out /app/output
 python3 -B scripts/validate.py --case /input/case.json --result /app/output/result.json
 python3 -B scripts/validate_figures.py --result /app/output/result.json
-python3 -B scripts/test_pipeline.py   # optional regression suite
+python3 -B scripts/test_pipeline.py
 ```
 
-Requires only `numpy` + `matplotlib` + the Python standard library.
+Requires only NumPy, Matplotlib, and the Python standard library.
+
+## Replay
+
+From a generated output directory:
+
+```bash
+python -B code/pipeline.py --case replay_case.json --task task_snapshot.md --out .
+```
+
+Omit `--task` if no task snapshot was produced. The complete output directory can
+be moved before running the same command.
 
 ## Minimal example
 

@@ -1,69 +1,92 @@
-# Statistical methods (documented, deterministic)
+# Statistical methods
 
-The pipeline reports statistics with the exact method, so a reader can re-derive
-every number.  All tests are two-sided unless stated otherwise.
+All tests are two-sided unless stated otherwise. Every reported statistic is
+also written to a machine-readable table and checked by an independent path.
 
-## Descriptive statistics (per group, per figure)
+## Descriptive statistics
 
-- `n` — number of finite observations after cleaning (and, for figures with
-  `unit_id`/`replicate_unit`, after averaging technical repeats within a unit).
-- `mean` — arithmetic mean.
-- `sd` — sample standard deviation, denominator `n-1` (numpy `ddof=1`).
-- `se` — standard error of the mean, `sd / sqrt(n)`.
-- `ci95` — 95% confidence interval of the mean, `t_{0.975, n-1} * se`;
-  the t quantile is obtained by numerical inversion of the t CDF for every df
-  (including df>30), not by an undocumented normal approximation.
-- For `n = 1`, `sd`/`se`/`ci95` are `null`, not `0`.
+For each rendered category/group after declared cleaning and any observational
+unit aggregation:
+
+- n is the finite observation count;
+- mean is the arithmetic mean;
+- SD is the sample standard deviation with denominator n−1;
+- SEM is SD/√n;
+- CI95 half-width is `t(0.975, n−1) × SEM`.
+
+For n=1, SD/SEM/CI95 are null and no interval artist is drawn. Boxplots use
+linear percentile interpolation for Q1/median/Q3 and Tukey 1.5×IQR fences;
+whiskers are the most extreme observations inside the fences and outliers remain
+visible.
 
 ## Correlation
 
-- Pearson `r` on complete pairs taken from the **same original rows**; x and y
-  missing values are never filtered independently.  Report `n` and, where defined,
-  the two-sided p-value.
-- Two-sided p-value via the t transform
-  `t = r * sqrt((n-2)/(1-r^2))`, `df = n-2`, using the regularized incomplete
-  beta function.  Requires `n >= 3`; a constant variable gives `r = null`.
-- The correlation heatmap fixes the colour scale to `[-1, 1]`; pairs with fewer
-  than 3 complete observations or a constant variable are left blank (not 0).
-  A constant variable's diagonal cell is also blank because its self-correlation
-  is undefined.
+Pearson r uses pairwise-complete finite observations and reports its own n. The
+p-value uses `t = r√((n−2)/(1−r²))`, df=n−2. It requires n≥3 and non-zero
+variance in both variables. Undefined values are null.
 
-## Regression
+Heatmaps have a fixed [-1,1] colour scale. Constant or insufficient pairs,
+including undefined diagonal cells, are opaque grey `NA`, not zero. The companion
+statistics table contains every unique pair's n/r/p and undefined reason, plus
+variable-key/full-label mappings.
 
-- Ordinary least squares `y ~ x` (numpy `polyfit`, degree 1): slope, intercept,
-  `R^2`, and a 95% mean-confidence band `mean ± t_{0.975,n-2} * SE_mean`.
-- Zero-variance `x` → slope/intercept/`R^2` are `null`.
-- For `n <= 2`, a fitted line may be shown but the 95% confidence band is
-  undefined (zero residual degrees of freedom); no zero-width band is fabricated.
+## Regression and fit layers
 
-## Group comparison and significance (only when requested)
+Scatter defaults to observations only. `fit=true` requests one pooled OLS model;
+`fit_group=true` or `fit_by_group=true` requests a separate model for every
+rendered group. A confidence-band option without a fit does not introduce a fit.
 
-- `significance: true` / `"auto"` triggers a documented test across the x-axis
-  categories (values pooled over a group channel when present).
-- Two groups → **Welch two-sample t-test** (unequal variance): test statistic,
-  Welch-Satterthwaite `df`, two-sided p.  A zero-variance or n=1 group is skipped
-  and reported, not tested against falsely.
-- Three or more groups, all approximately normal (a permissive skewness/kurtosis
-  screening: `|skew| < 2` and `|excess kurtosis| < 7`) → **one-way ANOVA**
-  (F statistic, `df1 = k-1`, `df2 = N-k`, p via the F distribution).
-- Otherwise → **Kruskal-Wallis H** (midranks, standard tie correction, chi-square p).
-- Post-hoc tests match the omnibus family: Welch t-tests after ANOVA; two-sided
-  Mann-Whitney U tests (normal approximation with tie and continuity correction)
-  after Kruskal-Wallis.  Three or more groups use **Holm-adjusted pairwise
-  p-values** for `ns`, `*`, `**`, `***`; the raw and adjusted p-values, test
-  statistics, correction and untestable-pair reasons are recorded.  The chart
-  caption names the method.
+OLS reports slope, intercept, and R². Zero-variance x makes the fit undefined;
+zero-variance y can have a defined slope but undefined R². The 95% confidence
+band concerns the fitted mean:
 
-## Provided significance (passthrough)
+`fitted mean ± t(0.975,n−2) × SE(fitted mean)`.
 
-A `significance` object already supplied by the case (`{method, pairs:[{a,b,label}]}`,
-or an equivalent list) is rendered verbatim with its stated method; no test is
-invented and nothing is re-labelled.
+It requires residual df>0. A two-point line therefore has no band, rather than a
+zero-width interval. Group captions use only that group's statistics.
 
-## Numerical implementation
+## Requested group significance
 
-- Regularized incomplete beta `I_x(a,b)` (continued fraction) for t, F and
-  correlation p-values.
-- Regularized incomplete gamma (series + Lentz continued fraction) for
-  chi-square (Kruskal-Wallis) p-values.
-- No `pandas`/`scipy` dependency: `numpy` + `matplotlib` + stdlib only.
+A supplied significance object/list is passed through with its stated method and
+is not recomputed. `significance=true` or `"auto"` uses:
+
+- two groups: Welch unequal-variance t-test;
+- at least three groups and no group flagged by the documented permissive
+  skewness/excess-kurtosis screen: one-way ANOVA, followed by pairwise Welch
+  tests with Holm adjustment;
+- otherwise: tie-corrected Kruskal–Wallis, followed by Dunn pooled-rank tests
+  with Holm adjustment across the complete pair family.
+
+Stars use adjusted p-values: ns, *, **, *** at the declared alpha and 0.01/0.001
+thresholds. Untestable pairs retain null p-values and explicit reasons.
+
+Automatic inference is declined for a colour-stratified marginal estimand,
+wide-to-long data with possible pairing, or technical-replicate aggregation
+unless the request supplies a structured design:
+
+```json
+{
+  "inference_design": {
+    "scope": "marginal",
+    "independent_observational_units": true,
+    "pairing": "none"
+  }
+}
+```
+
+The declaration is retained in the analysis. It does not implement a paired or
+clustered test; such designs require supplied appropriate results. A declined
+requested test makes the figure partial.
+
+## Numerical implementation and independent QA
+
+The runtime uses stdlib/NumPy/Matplotlib only. Student-t quantiles are cached;
+regularized beta evaluation applies symmetry near x=1 and a checked continued
+fraction, avoiding catastrophic loss for probabilities near one. Kruskal–Wallis
+uses an explicit tie correction, and Dunn tests use pooled ranks rather than
+separate re-ranking.
+
+`pipeline.numerical_recheck` reconstructs values with stdlib arithmetic rather
+than calling plotting statistics. Its t-based interval checks use a separate
+adaptive Simpson density integration and bisection implementation. A chart with
+no applicable independent checks fails QA instead of returning an unscored pass.

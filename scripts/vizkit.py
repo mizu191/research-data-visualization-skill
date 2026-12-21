@@ -12,6 +12,7 @@ reproducible.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -75,19 +76,21 @@ OKABE_ITO = [
     "#000000",  # black
 ]
 
-# Grayscale luminance rank of the Okabe-Ito palette (for optional grayscale check).
-# Values are approximate relative luminance (0..1); ordering is used to advise
-# remapping when only colour is available.
-GRAYSCALE_LUMINANCE = {
-    "#0072B2": 0.208,
-    "#E69F00": 0.567,
-    "#009E73": 0.332,
-    "#D55E00": 0.411,
-    "#CC79A7": 0.459,
-    "#56B4E9": 0.596,
-    "#F0E442": 0.854,
-    "#000000": 0.000,
-}
+def relative_luminance(color: str) -> float:
+    """WCAG/sRGB relative luminance after conversion to linear RGB."""
+    value = color.lstrip("#")
+    channels = [int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+              for v in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast_ratio(color_a: str, color_b: str = "#FFFFFF") -> float:
+    a, b = relative_luminance(color_a), relative_luminance(color_b)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+GRAYSCALE_LUMINANCE = {color: relative_luminance(color) for color in OKABE_ITO}
 
 # Diverging colour map fixed to [-1, 1] for correlation matrices.
 _DIVERGING_STOPS = {
@@ -201,7 +204,7 @@ def apply_theme(font_family: str = "DejaVu Sans") -> None:
         "svg.fonttype": "none",       # keep editable <text> in SVG
         "pdf.fonttype": 42,           # TrueType embedding in PDF
         "ps.fonttype": 42,
-        "savefig.bbox": "tight",
+        "savefig.bbox": None,
         "figure.dpi": 100,
         "savefig.dpi": 300,
         "hatch.linewidth": 0.4,
@@ -288,6 +291,7 @@ def sample_stats(values: list[float]) -> dict:
     return {"n": n, "mean": m, "sd": sd, "se": se, "ci95": ci95}
 
 
+@functools.lru_cache(maxsize=2048)
 def _t975(df: float) -> float:
     """Student-t 0.975 quantile by numerical inversion of its exact CDF.
 
@@ -331,52 +335,80 @@ def pearson_r(x: list[float], y: list[float]) -> dict:
     return {"n": n, "r": r, "p": p, "reason": None}
 
 
-def _two_tailed_t_p(t: float, df: int) -> float:
-    """Approximate two-sided p from Student t (incomplete beta via series)."""
+def _two_tailed_t_p(t: float, df: float) -> float:
+    """Exact two-sided Student-t tail probability from the regularized beta."""
     t = abs(float(t))
+    df = float(df)
+    if not math.isfinite(t) or not math.isfinite(df) or df <= 0:
+        return 0.0 if math.isinf(t) and math.isfinite(df) and df > 0 else float("nan")
     x = df / (df + t * t)
-    ib = _incomplete_beta(x, df / 2.0, 0.5)
-    return float(ib)
+    return _checked_probability(_incomplete_beta(x, df / 2.0, 0.5), "Student-t")
 
 
-def _incomplete_beta(x: float, a: float, b: float, eps: float = 1e-12) -> float:
-    """Regularized incomplete beta function I_x(a,b), continued-fraction method."""
+def _checked_probability(value: float, label: str) -> float:
+    """Permit only floating-point-scale excursions outside [0, 1]."""
+    value = float(value)
+    if not math.isfinite(value):
+        raise ArithmeticError(f"{label} probability is not finite: {value}")
+    if value < -1e-12 or value > 1.0 + 1e-12:
+        raise ArithmeticError(f"{label} probability outside [0,1]: {value}")
+    return min(1.0, max(0.0, value))
+
+
+def _beta_continued_fraction(x: float, a: float, b: float,
+                             eps: float = 1e-16, max_iter: int = 400) -> float:
+    """Modified Lentz continued fraction for the incomplete beta kernel."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = tiny if abs(d) < tiny else d
+        c = tiny if abs(c) < tiny else c
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = tiny if abs(d) < tiny else d
+        c = tiny if abs(c) < tiny else c
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= eps:
+            return h
+    raise ArithmeticError("incomplete-beta continued fraction did not converge")
+
+
+def _incomplete_beta(x: float, a: float, b: float, eps: float = 1e-16) -> float:
+    """Regularized I_x(a,b) with the standard symmetry transform.
+
+    Directly evaluating the continued fraction near x=1 is catastrophically
+    inaccurate for t and F survival probabilities.  The complementary fraction
+    is therefore used on the numerically stable side of the distribution.
+    """
+    x, a, b = float(x), float(a), float(b)
+    if a <= 0 or b <= 0 or not all(math.isfinite(v) for v in (x, a, b)):
+        return float("nan")
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
         return 1.0
-    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
-    front = math.exp(math.log(x) * a + math.log(1.0 - x) * b - lbeta) / a
-    c = 1.0
-    d = 1.0 - (a + b) * x / (a + 1.0)
-    if abs(d) < 1e-30:
-        d = 1e-30
-    d = 1.0 / d
-    h = d
-    for m in range(1, 200):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((a + m2 - 1.0) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < 1e-30:
-            d = 1e-30
-        c = 1.0 + aa / c
-        if abs(c) < 1e-30:
-            c = 1e-30
-        d = 1.0 / d
-        h *= d * c
-        aa = -(a + m) * (a + b + m) * x / ((a + m2) * (a + m2 + 1.0))
-        d = 1.0 + aa * d
-        if abs(d) < 1e-30:
-            d = 1e-30
-        c = 1.0 + aa / c
-        if abs(c) < 1e-30:
-            c = 1e-30
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < eps:
-            break
-    return front * h
+    log_beta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    if x < (a + 1.0) / (a + b + 2.0):
+        front = math.exp(a * math.log(x) + b * math.log1p(-x) - log_beta)
+        return front * _beta_continued_fraction(x, a, b, eps) / a
+    complement = 1.0 - x
+    front = math.exp(b * math.log(complement) + a * math.log1p(-complement) - log_beta)
+    return 1.0 - front * _beta_continued_fraction(complement, b, a, eps) / b
 
 
 def _regularized_gamma_lower(a: float, x: float, terms: int = 2000) -> float:
@@ -433,7 +465,8 @@ def chi2_sf(x: float, df: float) -> float:
     """Chi-square survival function (right-tail p-value)."""
     if x < 0.0 or df <= 0.0:
         return float("nan")
-    return _regularized_gamma_upper(df / 2.0, x / 2.0)
+    return _checked_probability(_regularized_gamma_upper(df / 2.0, x / 2.0),
+                                "chi-square")
 
 
 def f_dist_sf(f: float, df1: float, df2: float) -> float:
@@ -441,7 +474,8 @@ def f_dist_sf(f: float, df1: float, df2: float) -> float:
     if f < 0.0 or df1 <= 0.0 or df2 <= 0.0:
         return float("nan")
     x = df2 / (df2 + df1 * f)
-    return _incomplete_beta(x, df2 / 2.0, df1 / 2.0)
+    return _checked_probability(_incomplete_beta(x, df2 / 2.0, df1 / 2.0),
+                                "F distribution")
 
 
 def welch_t_test(a: list[float], b: list[float]) -> dict:
@@ -569,6 +603,48 @@ def mann_whitney_u(a: list[float], b: list[float]) -> dict:
             "reason": None, "method": "normal approximation with tie and continuity correction"}
 
 
+def dunn_posthoc(groups: dict) -> list[dict]:
+    """Dunn pairwise rank comparisons using the pooled Kruskal-Wallis ranks.
+
+    The tie correction uses all groups, unlike a set of separately re-ranked
+    Mann-Whitney tests.  p-values are asymptotic normal and two-sided; Holm
+    adjustment is applied by the caller across the complete family.
+    """
+    names = [name for name, values in groups.items() if values is not None and len(values) > 0]
+    arrays = {name: np.asarray([float(x) for x in groups[name] if _is_finite(x)])
+              for name in names}
+    arrays = {name: arr for name, arr in arrays.items() if arr.size}
+    names = list(arrays)
+    pooled = np.concatenate([arrays[name] for name in names])
+    n_total = int(pooled.size)
+    ranks, tie_sum = _average_ranks(pooled)
+    rank_means = {}
+    start = 0
+    for name in names:
+        size = int(arrays[name].size)
+        rank_means[name] = float(np.mean(ranks[start:start + size]))
+        start += size
+    base_var = n_total * (n_total + 1) / 12.0
+    if n_total > 1:
+        base_var -= tie_sum / (12.0 * (n_total - 1))
+    pairs = []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            na, nb = int(arrays[a].size), int(arrays[b].size)
+            var = base_var * (1.0 / na + 1.0 / nb)
+            if var <= 0:
+                pairs.append({"a": a, "b": b, "n1": na, "n2": nb, "z": None,
+                              "p": None, "reason": "zero pooled rank variance"})
+                continue
+            z = abs(rank_means[a] - rank_means[b]) / math.sqrt(var)
+            p = math.erfc(z / math.sqrt(2.0))
+            pairs.append({"a": a, "b": b, "n1": na, "n2": nb, "z": float(z),
+                          "mean_rank_1": rank_means[a], "mean_rank_2": rank_means[b],
+                          "p": _checked_probability(p, "Dunn"), "reason": None,
+                          "method": "Dunn pooled-rank normal approximation"})
+    return pairs
+
+
 def _holm_adjust(pairs: list[dict]) -> None:
     """Add Holm-adjusted p-values in place, leaving untestable pairs as null."""
     valid = [(i, p["p"]) for i, p in enumerate(pairs) if p.get("p") is not None]
@@ -640,20 +716,19 @@ def pairwise_significance(groups: dict, alpha: float = 0.05) -> dict:
     if normal:
         res = one_way_anova([arrays[n].tolist() for n in names])
         test = "one-way ANOVA"
-        pairwise_test = welch_t_test
         pairwise_name = "Welch t-tests"
         base = res.get("p")
+        pairs = []
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                stat = welch_t_test(arrays[names[i]].tolist(), arrays[names[j]].tolist())
+                pairs.append({"a": names[i], "b": names[j], **stat})
     else:
         res = kruskal_wallis([arrays[n].tolist() for n in names])
         test = "Kruskal-Wallis"
-        pairwise_test = mann_whitney_u
-        pairwise_name = "Mann-Whitney U tests"
+        pairwise_name = "Dunn pooled-rank tests"
         base = res.get("p")
-    pairs = []
-    for i in range(len(names)):
-        for j in range(i + 1, len(names)):
-            stat = pairwise_test(arrays[names[i]].tolist(), arrays[names[j]].tolist())
-            pairs.append({"a": names[i], "b": names[j], **stat})
+        pairs = dunn_posthoc(arrays)
     _holm_adjust(pairs)
     for p in pairs:
         p["label"] = _sig_label(p.get("p_adjusted"), alpha)
@@ -691,13 +766,21 @@ def parse_datetime(value):
     if not s:
         return None
     import datetime as _dt
-    # Try ISO-like formats first.
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
-                "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S.%f", "%Y%m%d"):
-        try:
-            return _dt.datetime.strptime(s, fmt).timestamp()
-        except ValueError:
-            continue
+    try:
+        parsed = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+                    "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S.%f", "%Y%m%d"):
+            try:
+                parsed = _dt.datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+        return parsed.astimezone(_dt.timezone.utc).timestamp()
     # numeric fallback
     try:
         f = float(s)
@@ -803,20 +886,28 @@ def save_figure(fig, out_base: str, dpi: int = 600, formats: list[str] | None = 
     """
     formats = formats or ["pdf", "png", "svg"]
     saved = {}
+    fig.canvas.draw()
+    width_in, height_in = (float(v) for v in fig.get_size_inches())
+    effective_dpi = max(300, int(dpi))
     for fmt in formats:
         path = f"{out_base}.{fmt}"
         if fmt == "png":
-            fig.savefig(path, dpi=max(300, dpi), bbox_inches="tight")
+            fig.savefig(path, dpi=effective_dpi, facecolor="white")
         elif fmt == "pdf":
-            fig.savefig(path, format="pdf", bbox_inches="tight")
+            fig.savefig(path, format="pdf", facecolor="white")
             _normalize_pdf_metadata(path)
         elif fmt == "svg":
-            fig.savefig(path, format="svg", bbox_inches="tight")
+            fig.savefig(path, format="svg", facecolor="white")
             _normalize_svg_metadata(path)
         else:
             continue
         saved[fmt] = {"path": path, "bytes": os.path.getsize(path),
-                      "sha256": sha256_file(path)}
+                      "sha256": sha256_file(path),
+                      "width_mm": width_in * MM_PER_INCH,
+                      "height_mm": height_in * MM_PER_INCH,
+                      "dpi": effective_dpi if fmt == "png" else None,
+                      "expected_width_px": int(width_in * effective_dpi) if fmt == "png" else None,
+                      "expected_height_px": int(height_in * effective_dpi) if fmt == "png" else None}
     return saved
 
 
@@ -902,8 +993,25 @@ def stable_seed(*parts) -> int:
 
 
 def json_dumps(obj) -> str:
-    return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=False,
-                      default=_json_default)
+    """Strict RFC 8259 JSON: non-finite numbers become explicit null values."""
+    return json.dumps(_json_sanitize(obj), ensure_ascii=False, indent=2,
+                      sort_keys=False, allow_nan=False, default=_json_default)
+
+
+def _json_sanitize(value):
+    if isinstance(value, dict):
+        return {str(k): _json_sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_sanitize(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_sanitize(value.tolist())
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        value = float(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _json_default(o):

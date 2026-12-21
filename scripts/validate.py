@@ -15,6 +15,8 @@ import argparse
 import json
 import os
 
+from validate_figures import resolve_artifact
+
 REQUIRED_ROOT = ["case_id", "status", "summary", "figures", "evidence_map",
                  "data_to_visual_map", "uncertainty", "sources", "change_records"]
 REQUIRED_FIGURE = ["figure_id", "status", "chart_type", "caption", "files",
@@ -68,6 +70,10 @@ def main(argv=None):
     overall = raw_status if isinstance(raw_status, str) else (raw_status or {}).get("overall")
     if overall == "error":
         errors.append(f"pipeline status is error: {result.get('summary')}")
+    elif overall != "complete":
+        unmet = (raw_status or {}).get("unmet", []) if isinstance(raw_status, dict) else \
+            (result.get("status_detail") or {}).get("unmet", [])
+        errors.append(f"pipeline status is not complete: {overall}; unmet={unmet}")
 
     contract = case.get("output_contract") or case.get("outputContract") or {}
     if isinstance(contract, dict) and contract:
@@ -104,16 +110,20 @@ def main(argv=None):
                 if fmt not in files:
                     errors.append(f"figure {fid} missing {fmt} export")
                     continue
-                path = files[fmt].get("path")
+                path = resolve_artifact(args.result, files[fmt].get("path"))
                 if not path or not os.path.isfile(path):
                     errors.append(f"figure {fid} {fmt} file not found: {path}")
             numeric = f.get("qa", {}).get("numerical", {})
-            if numeric.get("all_match") is False:
-                errors.append(f"figure {fid} independent numerical recheck mismatch")
+            if numeric.get("all_match") is not True or numeric.get("check_count", 0) <= 0:
+                errors.append(f"figure {fid} independent numerical recheck missing or mismatched")
+            visual = f.get("qa", {}).get("visual", {})
+            if visual.get("ok") is not True:
+                errors.append(f"figure {fid} measured visual/glyph/layout QA failed")
             for element, state in (f.get("chart_elements") or {}).items():
                 if state == "missing":
                     errors.append(f"figure {fid} chart element missing: {element}")
-            for name in ("figure_tsv", "spec_json", "analysis_json", "lineage_json"):
+            for name in ("figure_tsv", "spec_json", "analysis_json", "lineage_json",
+                         "statistics_tsv"):
                 if name not in f.get("data_files", {}):
                     errors.append(f"figure {fid} missing data artifact: {name}")
 

@@ -162,15 +162,24 @@ def load_dataset(spec: dict, case_dir: str, source_path: str) -> dict:
     ext = os.path.splitext(path)[1].lower()
     try:
         if ext in (".db", ".sqlite", ".sqlite3", ".db3"):
-            return _load_sqlite(path, spec)
-        if ext == ".csv":
-            return _load_delimited(path, ",")
-        if ext in (".tsv", ".tab"):
-            return _load_delimited(path, "\t")
-        if ext == ".json":
-            return _load_json_table(path)
-        # Fallback: sniff by reading the first line.
-        return _load_delimited(path, None)
+            result = _load_sqlite(path, spec)
+        elif ext == ".csv":
+            result = _load_delimited(path, ",")
+        elif ext in (".tsv", ".tab"):
+            result = _load_delimited(path, "\t")
+        elif ext == ".json":
+            result = _load_json_table(path)
+        else:
+            # Fallback: sniff by reading the first line.
+            result = _load_delimited(path, None)
+        digest = hashlib.sha256()
+        with open(path, "rb") as source_file:
+            for chunk in iter(lambda: source_file.read(65536), b""):
+                digest.update(chunk)
+        result["resolved_path"] = os.path.abspath(path)
+        result["source_sha256"] = digest.hexdigest()
+        result["source_bytes"] = os.path.getsize(path)
+        return result
     except Exception as exc:  # noqa: BLE001 - report honestly
         return {"columns": [], "rows": [], "error": f"{type(exc).__name__}: {exc}",
                 "path": path}
@@ -221,6 +230,8 @@ def _load_sqlite(path: str, spec: dict) -> dict:
         result = {"columns": columns, "rows": rows, "origin": origin}
         if query:
             result["query"] = query
+        else:
+            result["table"] = str(table)
         return result
     finally:
         conn.close()

@@ -14,6 +14,8 @@ evidence.  A failure on one figure does not abort the others.
 from __future__ import annotations
 
 import argparse
+import copy
+import functools
 import datetime as _dt
 import json
 import math
@@ -43,9 +45,11 @@ from dataio import (
     _first, _as_list, _is_missing,
 )
 import plotting
+import analysis_plan
+import visual_qa
 import validate_figures as figure_validation
 
-CODE_VERSION = "3.0.0"
+CODE_VERSION = "4.0.0"
 
 
 def _now_utc() -> str:
@@ -60,21 +64,101 @@ def _write_result(out_dir: str, result: dict) -> str:
     return path
 
 
+def _write_captions(out_dir, result):
+    lines = [f"# Figure captions — {result.get('case_id', '')}", "",
+             f"Overall status: {result.get('status', {}).get('overall', 'partial') if isinstance(result.get('status'), dict) else result.get('status')}",
+             ""]
+    for figure in result.get("figures") or []:
+        lines.extend([f"## {figure.get('figure_id', 'Figure')}", "",
+                      f"- Status: {figure.get('status')}",
+                      f"- Chart family: {figure.get('chart_type') or 'not rendered'}",
+                      f"- Statistics table: {figure.get('data_files', {}).get('statistics_tsv') or 'not produced'}",
+                      "", figure.get("caption") or figure.get("error") or "No caption available.", ""])
+        if figure.get("warnings"):
+            lines.extend(["Warnings: " + "; ".join(figure["warnings"]), ""])
+    path = os.path.join(out_dir, "captions.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines))
+    return path
+
+
+def _write_artifact_manifest(out_dir):
+    records = []
+    for root, directories, names in os.walk(out_dir):
+        directories.sort()
+        for name in sorted(names):
+            path = os.path.join(root, name)
+            relative = os.path.relpath(path, out_dir)
+            if relative == "artifact_manifest.json" or not os.path.isfile(path):
+                continue
+            records.append({"path": relative.replace(os.sep, "/"),
+                            "bytes": os.path.getsize(path), "sha256": sha256_file(path)})
+    path = os.path.join(out_dir, "artifact_manifest.json")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json_dumps({"version": CODE_VERSION, "root": ".", "files": records,
+                            "file_count": len(records)}))
+    return path
+
+
 def _snapshot_code(out_dir: str) -> dict:
     """Copy the exact runnable code into the output and record its hashes."""
     code_dir = os.path.join(out_dir, "code")
     os.makedirs(code_dir, exist_ok=True)
     source_dir = os.path.dirname(os.path.abspath(__file__))
     evidence = {}
-    for name in ("pipeline.py", "vizkit.py", "dataio.py", "plotting.py",
-                 "validate.py", "validate_figures.py"):
+    for name in sorted(n for n in os.listdir(source_dir) if n.endswith(".py")):
         src = os.path.join(source_dir, name)
         if not os.path.isfile(src):
             continue
         dst = os.path.join(code_dir, name)
-        shutil.copyfile(src, dst)
+        same_file = os.path.abspath(src) == os.path.abspath(dst)
+        if not same_file and os.path.exists(dst):
+            try:
+                same_file = os.path.samefile(src, dst)
+            except OSError:
+                same_file = False
+        if not same_file:
+            shutil.copyfile(src, dst)
         evidence[name] = {"path": f"code/{name}", "sha256": sha256_file(dst)}
     return evidence
+
+
+def _write_replay_inputs(out_dir: str, raw_case: dict, plan: dict,
+                         dictionary: dict, task_text: str) -> tuple[str, str | None]:
+    """Write a relocatable replay case backed by the delivered source TSV."""
+    replay = copy.deepcopy(raw_case)
+    original_dataset = replay.get("dataset") if isinstance(replay.get("dataset"), dict) else {}
+    dataset = {"name": original_dataset.get("name") or "source",
+               "path": "source_data.tsv",
+               "dictionary": list(dictionary.values())}
+    for key in ("drop_duplicates",):
+        if key in original_dataset:
+            dataset[key] = original_dataset[key]
+    replay_query = original_dataset.get("replay_query") or original_dataset.get("query")
+    replay_table = original_dataset.get("replay_table") or original_dataset.get("table")
+    replay_origin = original_dataset.get("replay_origin")
+    original_path = str(original_dataset.get("path") or original_dataset.get("file") or "")
+    if replay_origin is None and (replay_query or replay_table or
+                                  original_path.lower().endswith((".db", ".sqlite", ".sqlite3", ".db3"))):
+        replay_origin = "sqlite"
+    if replay_query:
+        dataset["replay_query"] = replay_query
+    if replay_table:
+        dataset["replay_table"] = replay_table
+    if replay_origin:
+        dataset["replay_origin"] = replay_origin
+    replay["dataset"] = dataset
+    replay["figure_requests"] = copy.deepcopy(plan.get("requests") or [])
+    replay["output_contract"] = copy.deepcopy(raw_case.get("output_contract") or {})
+    replay_path = os.path.join(out_dir, "replay_case.json")
+    with open(replay_path, "w", encoding="utf-8") as f:
+        f.write(json_dumps(replay))
+    replay_task = None
+    if task_text:
+        replay_task = os.path.join(out_dir, "task_snapshot.md")
+        with open(replay_task, "w", encoding="utf-8", newline="\n") as f:
+            f.write(task_text)
+    return replay_path, replay_task
 
 
 def _bind_output_contract(result: dict, contract) -> None:
@@ -94,7 +178,8 @@ def _bind_output_contract(result: dict, contract) -> None:
         "data_quality": {"path": "data_quality.json"},
         "code": {"path": "code/", "entry_point": "code/pipeline.py"},
         "query_results": {"path": "source_data.tsv",
-                          "query": result.get("sources", {}).get("query")},
+                          "query": (result.get("sources", {}).get("query") or
+                                    result.get("sources", {}).get("replay_query"))},
     }
     binding = {}
     unmet_reasons = {}
@@ -104,6 +189,8 @@ def _bind_output_contract(result: dict, contract) -> None:
         elif key in artifact_aliases and (
                 key != "query_results" or
                 result.get("sources", {}).get("query") or
+                result.get("sources", {}).get("replay_query") or
+                result.get("sources", {}).get("replay_origin") == "sqlite" or
                 str(result.get("sources", {}).get("dataset_origin", "")).startswith("sqlite:")):
             result[key] = artifact_aliases[key]
             binding[key] = "produced_or_mapped"
@@ -173,6 +260,14 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
     else:
         variables = []
 
+    referenced = {"x": x_col, "y": y_col, "group": group_col, "component": comp_col}
+    missing_references = [f"{role}={value}" for role, value in referenced.items()
+                          if value is not None and value not in columns]
+    missing_references.extend(f"variables={value}" for value in variables
+                              if value not in columns)
+    if missing_references:
+        raise ValueError("requested columns not found: " + ", ".join(missing_references))
+
     wide_transform = None
     if routing["chart_type"] in ("comparison_auto", "bar_with_error_points",
                                   "point_comparison", "boxplot_points") and \
@@ -184,6 +279,9 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
                  if dictionary.get(v, {}).get("unit") is not None}
         if len(units) > 1:
             raise ValueError(f"wide comparison columns have incompatible units: {sorted(units)}")
+        if not units and len(variables) > 1 and not req.get("allow_shared_scale"):
+            raise ValueError("wide comparison unit compatibility is unknown; declare a shared "
+                             "unit or set allow_shared_scale=true after scientific review")
         long_rows, long_lineage = [], []
         for i, row in enumerate(rows):
             for variable in variables:
@@ -208,16 +306,11 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
 
     if not x_col and variables and routing["chart_type"] in ("correlation_heatmap",):
         x_col = None
-    if not x_col and not variables:
-        # Last-resort defaults from the dictionary.
-        cont = [c for c in columns if col_types.get(c) == "continuous"]
-        cat = [c for c in columns if col_types.get(c) == "categorical"]
-        if routing["chart_type"] in ("correlation_heatmap",):
-            variables = cont
-        elif cat and cont:
-            x_col, y_col = cat[0], cont[0]
-        elif cont:
-            x_col, y_col = cont[0], cont[1] if len(cont) > 1 else cont[0]
+    if not x_col and not variables and routing["chart_type"] == "correlation_heatmap":
+        # The analysis plan normally supplies this list; this branch is limited
+        # to direct programmatic build_fig_spec use and is never a first-column
+        # substitute for comparison/scatter axes.
+        variables = [c for c in columns if col_types.get(c) == "continuous"]
 
     x_label = req.get("x_label") or req.get("xlabel")
     y_label = req.get("y_label") or req.get("ylabel")
@@ -283,9 +376,16 @@ def build_fig_spec(req: dict, columns: list[str], rows: list[dict],
         "x_label": x_label, "y_label": y_label,
         "x_unit": x_unit, "y_unit": y_unit, "group_label": group_label,
         "error_bar": error_bar,
+        "fit": bool(req.get("fit") is True or str(req.get("fit")).lower() in
+                    ("ols", "linear", "true", "1") or req.get("fit_group") or
+                    req.get("fit_by_group") or req.get("fit_line")),
         "fit_group": bool(req.get("fit_group") or req.get("fit_by_group")),
+        "confidence_band": bool(req.get("confidence_band", True)),
         "significance": req.get("significance") or req.get("sig"),
+        "inference_design": req.get("inference_design"),
         "width_mm": width_mm, "height_mm": height_mm, "dpi": dpi,
+        "width_explicit": any(req.get(k) is not None for k in ("width_mm", "venue", "column")),
+        "height_explicit": any(req.get(k) is not None for k in ("height_mm", "height")),
         "formats": formats,
         "font_family": font_family,
         "data": spec_data, "columns": columns, "col_types": col_types,
@@ -414,99 +514,354 @@ def _stdlib_pearson(xs, ys):
     return n, sxy / math.sqrt(sxx * syy)
 
 
+def _adaptive_simpson(func, a, b, tolerance=2e-11, depth=18):
+    """Adaptive Simpson integration used only by the independent QA path."""
+    def mid(a, b):
+        return (a + b) / 2.0
+    fa, fb, fm = func(a), func(b), func(mid(a, b))
+    whole = (b - a) * (fa + 4.0 * fm + fb) / 6.0
+
+    def recurse(a, b, fa, fm, fb, estimate, tol, remaining):
+        m = mid(a, b)
+        lm, rm = mid(a, m), mid(m, b)
+        flm, frm = func(lm), func(rm)
+        left = (m - a) * (fa + 4.0 * flm + fm) / 6.0
+        right = (b - m) * (fm + 4.0 * frm + fb) / 6.0
+        delta = left + right - estimate
+        if remaining <= 0 or abs(delta) <= 15.0 * tol:
+            return left + right + delta / 15.0
+        return (recurse(a, m, fa, flm, fm, left, tol / 2.0, remaining - 1) +
+                recurse(m, b, fm, frm, fb, right, tol / 2.0, remaining - 1))
+    return recurse(a, b, fa, fm, fb, whole, tolerance, depth)
+
+
+@functools.lru_cache(maxsize=512)
+def _independent_t975(df):
+    """Independent t quantile via density integration, not vizkit's beta code."""
+    df = float(df)
+    if not math.isfinite(df) or df <= 0:
+        return None
+    log_constant = (math.lgamma((df + 1.0) / 2.0) - math.lgamma(df / 2.0) -
+                    0.5 * math.log(df * math.pi))
+
+    def density(value):
+        return math.exp(log_constant - (df + 1.0) / 2.0 * math.log1p(value * value / df))
+
+    def cdf_positive(value):
+        if value == 0:
+            return 0.5
+        return 0.5 + _adaptive_simpson(density, 0.0, value)
+
+    lo, hi = 0.0, 2.0
+    while cdf_positive(hi) < 0.975 and hi < 1e5:
+        hi *= 2.0
+    for _ in range(52):
+        middle = (lo + hi) / 2.0
+        if cdf_positive(middle) < 0.975:
+            lo = middle
+        else:
+            hi = middle
+    return (lo + hi) / 2.0
+
+
+def _linear_percentile(sorted_values, probability):
+    if not sorted_values:
+        return None
+    position = (len(sorted_values) - 1) * probability
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    fraction = position - lower
+    return sorted_values[lower] * (1.0 - fraction) + sorted_values[upper] * fraction
+
+
 def numerical_recheck(analysis: dict, chart_type: str, fig_spec: dict | None = None) -> dict:
-    """Re-derive plotted numbers with stdlib arithmetic, not the plotting helpers."""
+    """Independently reconstruct every reported visual primitive with stdlib math."""
+    checks = []
+
+    def add(target, reported, recomputed, tolerance=1e-10):
+        checks.append({"target": target,
+                       **_numeric_check(target, reported, recomputed, tolerance)})
+
+    def flag(target, reported, recomputed=True):
+        checks.append({"target": target, "reported": reported, "recomputed": recomputed,
+                       "absolute_difference": None, "match": bool(reported == recomputed)})
+
     if not fig_spec:
-        return {"checks": [], "independent": False, "all_match": None,
+        return {"checks": [], "check_count": 0, "independent": False, "all_match": False,
                 "note": "figure data unavailable for independent recheck"}
     rows = fig_spec.get("data", [])
     stats = analysis.get("stats", {}) if isinstance(analysis, dict) else {}
-    checks = []
-    if chart_type in ("bar_with_error_points", "point_comparison", "boxplot_points",
-                      "comparison_auto"):
-        x_col, y_col = fig_spec.get("x_col"), fig_spec.get("y_col")
-        group_col = fig_spec.get("group_col")
-        vectors = {}
-        for row in rows:
-            if row.get(x_col) is None:
-                continue
-            try:
-                value = float(row.get(y_col))
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(value):
-                continue
-            category = str(row.get(x_col))
-            if group_col:
-                group = str(row.get(group_col)) if row.get(group_col) is not None else "Missing"
-                key = f"{category}|{group}"
-            else:
-                key = category
-            vectors.setdefault(key, []).append(value)
-        for key, reported in stats.items():
-            if not isinstance(reported, dict) or "mean" not in reported:
-                continue
-            vals = vectors.get(key, [])
-            n = len(vals)
-            mean = statistics.mean(vals) if vals else None
-            sd = statistics.stdev(vals) if n >= 2 else None
-            checks.append({"group": key,
-                           "n": _numeric_check("n", reported.get("n"), n),
-                           "mean": _numeric_check("mean", reported.get("mean"), mean),
-                           "sd": _numeric_check("sd", reported.get("sd"), sd)})
-    elif chart_type == "scatter_with_fit":
+    x_col, y_col, group_col = fig_spec.get("x_col"), fig_spec.get("y_col"), fig_spec.get("group_col")
+
+    def numeric_pairs(subset, xc, yc):
         pairs = []
-        for row in rows:
+        for row in subset:
             try:
-                x, y = float(row.get(fig_spec.get("x_col"))), float(row.get(fig_spec.get("y_col")))
+                x, y = float(row.get(xc)), float(row.get(yc))
             except (TypeError, ValueError):
                 continue
             if math.isfinite(x) and math.isfinite(y):
                 pairs.append((x, y))
+        return pairs
+
+    def fit_values(pairs):
+        if len(pairs) < 2:
+            return None, None, None
+        xs, ys = [p[0] for p in pairs], [p[1] for p in pairs]
+        mx, my = statistics.mean(xs), statistics.mean(ys)
+        sxx = sum((x - mx) ** 2 for x in xs)
+        if not sxx:
+            return None, None, None
+        slope = sum((x - mx) * (y - my) for x, y in pairs) / sxx
+        intercept = my - slope * mx
+        residual = sum((y - slope * x - intercept) ** 2 for x, y in pairs)
+        total = sum((y - my) ** 2 for y in ys)
+        r2 = 1.0 - residual / total if total else None
+        return slope, intercept, r2
+
+    def check_fit(prefix, reported, pairs):
+        slope, intercept, r2 = fit_values(pairs)
+        add(prefix + " slope", reported.get("slope"), slope)
+        add(prefix + " intercept", reported.get("intercept"), intercept)
+        add(prefix + " R2", reported.get("r2"), r2)
+
+    def check_band(prefix, band, pairs, fit):
+        if not pairs or fit.get("slope") is None:
+            flag(prefix + " band omitted", not band or not band.get("xs"))
+            return
+        if len(pairs) <= 2:
+            flag(prefix + " df=0 band omitted", not band or not band.get("xs"))
+            return
+        if not band or not band.get("xs"):
+            flag(prefix + " defined band present", False)
+            return
+        index = len(band["xs"]) // 2
+        xs, ys = [p[0] for p in pairs], [p[1] for p in pairs]
+        mx, my = statistics.mean(xs), statistics.mean(ys)
+        sxx = sum((x - mx) ** 2 for x in xs)
+        slope, intercept, _ = fit_values(pairs)
+        mse = sum((y - slope * x - intercept) ** 2 for x, y in pairs) / (len(pairs) - 2)
+        grid_x = band["xs"][index]
+        expected_mean = slope * grid_x + intercept
+        se = math.sqrt(mse * (1.0 / len(pairs) + (grid_x - mx) ** 2 / sxx))
+        margin = _independent_t975(len(pairs) - 2) * se
+        add(prefix + " band mean", band["mean"][index], expected_mean)
+        add(prefix + " band lower", band["lower"][index], expected_mean - margin, 2e-7)
+        add(prefix + " band upper", band["upper"][index], expected_mean + margin, 2e-7)
+
+    if chart_type in ("bar_with_error_points", "point_comparison", "boxplot_points",
+                      "comparison_auto"):
+        vectors = {}
+        for row in rows:
+            try:
+                value = float(row.get(y_col))
+            except (TypeError, ValueError):
+                continue
+            if row.get(x_col) is None or not math.isfinite(value):
+                continue
+            group = plotting._group_key(row.get(group_col)) if group_col else None
+            key = plotting._stat_key(str(row.get(x_col)), group)
+            vectors.setdefault(key, []).append(value)
+        for key, reported in stats.items():
+            if not isinstance(reported, dict) or "mean" not in reported:
+                continue
+            values = vectors.get(key, [])
+            n = len(values)
+            mean = statistics.mean(values) if values else None
+            sd = statistics.stdev(values) if n >= 2 else None
+            se = sd / math.sqrt(n) if sd is not None else None
+            add(key + " n", reported.get("n"), n)
+            add(key + " mean", reported.get("mean"), mean)
+            add(key + " SD", reported.get("sd"), sd)
+            add(key + " SEM", reported.get("se"), se)
+            ci = se * _independent_t975(n - 1) if se is not None else None
+            add(key + " CI95", reported.get("ci95"), ci, 2e-7)
+            if chart_type == "boxplot_points":
+                ordered = sorted(values)
+                q1 = _linear_percentile(ordered, 0.25)
+                median = _linear_percentile(ordered, 0.5)
+                q3 = _linear_percentile(ordered, 0.75)
+                iqr = q3 - q1
+                within = [v for v in ordered if q1 - 1.5 * iqr <= v <= q3 + 1.5 * iqr]
+                add(key + " Q1", reported.get("q1"), q1)
+                add(key + " median", reported.get("median"), median)
+                add(key + " Q3", reported.get("q3"), q3)
+                add(key + " lower whisker", reported.get("whisker_low"), min(within))
+                add(key + " upper whisker", reported.get("whisker_high"), max(within))
+
+    elif chart_type in ("scatter", "scatter_with_fit"):
+        pairs = numeric_pairs(rows, x_col, y_col)
         xs, ys = [p[0] for p in pairs], [p[1] for p in pairs]
         n, r = _stdlib_pearson(xs, ys)
-        pc = stats.get("overall_pearson", {})
-        fit = stats.get("overall_fit", {})
-        slope = None
-        if len(pairs) >= 2:
-            mx, my = statistics.mean(xs), statistics.mean(ys)
-            sxx = sum((x - mx) ** 2 for x in xs)
-            if sxx:
-                slope = sum((x - mx) * (y - my) for x, y in pairs) / sxx
-        checks.append({"overall": {
-            "n": _numeric_check("pearson n", pc.get("n"), n),
-            "r": _numeric_check("Pearson r", pc.get("r"), r),
-            "slope": _numeric_check("OLS slope", fit.get("slope"), slope)}})
+        reported_corr = stats.get("overall_pearson") or {}
+        add("scatter complete n", reported_corr.get("n"), n)
+        add("scatter Pearson r", reported_corr.get("r"), r)
+        scope = stats.get("fit_scope")
+        if scope == "overall":
+            check_fit("overall OLS", stats.get("overall_fit") or {}, pairs)
+        else:
+            flag("overall fit absent when not drawn", stats.get("overall_fit") is None)
+        grouped = {}
+        for row in rows:
+            group = plotting._group_key(row.get(group_col)) if group_col else None
+            pair = numeric_pairs([row], x_col, y_col)
+            if pair:
+                grouped.setdefault(group, []).extend(pair)
+        for record in stats.get("per_group") or []:
+            group = plotting.MISSING_GROUP if record.get("is_missing") else record.get("group")
+            group_pairs = grouped.get(group, [])
+            gx, gy = [p[0] for p in group_pairs], [p[1] for p in group_pairs]
+            gn, gr = _stdlib_pearson(gx, gy)
+            name = f"group {record.get('group')}"
+            add(name + " n", record.get("n"), gn)
+            add(name + " r", (record.get("pearson") or {}).get("r"), gr)
+            if scope == "group":
+                check_fit(name + " OLS", record.get("fit") or {}, group_pairs)
+                check_band(name, record.get("confidence_band"), group_pairs,
+                           record.get("fit") or {})
+            else:
+                flag(name + " fit absent", record.get("fit") is None)
+        if scope == "overall":
+            check_band("overall", stats.get("overall_confidence_band"), pairs,
+                       stats.get("overall_fit") or {})
+            flag("overall fit marked requested", stats.get("fit_requested"), True)
+        elif scope == "none":
+            flag("no fit layers reported", all(layer.get("kind") != "ols_fit"
+                                               for layer in analysis.get("layers") or []))
+
     elif chart_type == "correlation_heatmap":
-        for record in stats.get("records", []):
-            pairs = []
+        for record in stats.get("records") or []:
+            pairs = numeric_pairs(rows, record["x"], record["y"])
+            n, r = _stdlib_pearson([p[0] for p in pairs], [p[1] for p in pairs])
+            add(f"{record['x']} vs {record['y']} n", record.get("n"), n)
+            add(f"{record['x']} vs {record['y']} r", record.get("r"), r)
+            p = record.get("p")
+            flag(f"{record['x']} vs {record['y']} valid p",
+                 p is None or (isinstance(p, (int, float)) and math.isfinite(p) and 0 <= p <= 1))
+        for record in stats.get("diagonal") or []:
+            values = []
             for row in rows:
                 try:
-                    x, y = float(row.get(record["x"])), float(row.get(record["y"]))
+                    value = float(row.get(record["variable"]))
                 except (TypeError, ValueError):
                     continue
-                if math.isfinite(x) and math.isfinite(y):
-                    pairs.append((x, y))
-            n, r = _stdlib_pearson([p[0] for p in pairs], [p[1] for p in pairs])
-            checks.append({"pair": f"{record['x']} vs {record['y']}",
-                           "n": _numeric_check("n", record.get("n"), n),
-                           "r": _numeric_check("r", record.get("r"), r)})
-    flat = []
-    def flatten(obj):
-        if isinstance(obj, dict):
-            if "match" in obj and "reported" in obj:
-                flat.append(obj)
+                if math.isfinite(value):
+                    values.append(value)
+            sd = statistics.stdev(values) if len(values) >= 2 else None
+            expected_r = 1.0 if len(values) >= 3 and sd and sd > 0 else None
+            add(record["variable"] + " diagonal n", record.get("n"), len(values))
+            add(record["variable"] + " diagonal r", record.get("r"), expected_r)
+        matrix = stats.get("matrix") or {}
+        for a, row_values in matrix.items():
+            for b, value in row_values.items():
+                add(f"matrix symmetry {a}/{b}", value, (matrix.get(b) or {}).get(a))
+
+    elif chart_type == "histogram":
+        edges = stats.get("bin_edges") or []
+        values_by_group = {}
+        for row in rows:
+            try:
+                value = float(row.get(x_col))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                group = plotting._display_group(plotting._group_key(row.get(group_col))) \
+                    if group_col else "overall"
+                values_by_group.setdefault(group, []).append(value)
+        for record in stats.get("hist_records") or []:
+            values = values_by_group.get(record["group"], [])
+            left, right = record.get("left"), record.get("right")
+            expected = sum(1 for value in values
+                           if (left <= value < right) or
+                           (right == edges[-1] and left <= value <= right))
+            add(f"histogram {record['group']} bin {record['bin']}", record.get("count"), expected)
+            add(f"histogram {record['group']} bin {record['bin']} left", left, edges[record["bin"]])
+            add(f"histogram {record['group']} bin {record['bin']} right", right,
+                edges[record["bin"] + 1])
+
+    elif chart_type == "line_series":
+        import matplotlib.dates as mdates
+        vectors = {}
+        for row in rows:
+            try:
+                y = float(row.get(y_col))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(y):
+                continue
+            if stats.get("x_is_datetime"):
+                epoch = vizkit.parse_datetime(row.get(x_col))
+                if epoch is None:
+                    continue
+                x = mdates.date2num(_dt.datetime.fromtimestamp(epoch, _dt.timezone.utc))
             else:
-                for value in obj.values():
-                    flatten(value)
-        elif isinstance(obj, list):
-            for value in obj:
-                flatten(value)
-    flatten(checks)
-    return {"checks": checks, "independent": True,
-            "all_match": (all(c["match"] for c in flat) if flat else None),
-            "method": "Python stdlib statistics and summed cross-products; no vizkit/plotting statistics reused",
-            "tolerance": "relative 1e-10"}
+                try:
+                    x = float(row.get(x_col))
+                except (TypeError, ValueError):
+                    continue
+            group = plotting._display_group(plotting._group_key(row.get(group_col))) \
+                if group_col else None
+            vectors.setdefault((group, x), []).append(y)
+        for record in stats.get("trend_records") or []:
+            values = vectors.get((record.get("group"), record.get("x")), [])
+            add(f"line {record.get('group')} x={record.get('x')} n", record.get("n"), len(values))
+            add(f"line {record.get('group')} x={record.get('x')} mean", record.get("mean_y"),
+                statistics.mean(values) if values else None)
+        add("line raw n", stats.get("n_points"), sum(len(v) for v in vectors.values()))
+
+    elif chart_type == "stacked_bar":
+        raw, seen, counts = {}, {}, {}
+        for row in rows:
+            category = str(row.get(x_col)) if row.get(x_col) is not None else None
+            component_col = group_col or fig_spec.get("component_col")
+            component = str(row.get(component_col)) if component_col and row.get(component_col) is not None else None
+            try:
+                value = float(row.get(y_col))
+            except (TypeError, ValueError):
+                continue
+            if category is None or not math.isfinite(value):
+                continue
+            raw.setdefault(category, {}).setdefault(component, 0.0)
+            raw[category][component] += value
+            seen.setdefault(category, {}).setdefault(component, True)
+            counts[category] = counts.get(category, 0) + 1
+        for record in stats.get("cell_states") or []:
+            category = record["category"]
+            component = None if record.get("is_missing") else record.get("source_component")
+            display = record.get("component")
+            expected_raw = (raw.get(category) or {}).get(component, 0.0)
+            add(f"stack {category}/{display} raw", record.get("raw_sum"), expected_raw)
+            expected_state = ("unobserved" if component not in (seen.get(category) or {}) else
+                              "true_zero" if expected_raw == 0 else "observed")
+            flag(f"stack {category}/{display} state", record.get("state"), expected_state)
+            total = sum((raw.get(category) or {}).values())
+            expected_plot = (expected_raw / total if stats.get("normalized") and total > 0 else
+                             None if stats.get("normalized") else expected_raw)
+            add(f"stack {category}/{display} plotted", record.get("plotted_value"), expected_plot)
+        for category, expected_n in counts.items():
+            add(f"stack {category} n", (stats.get("n_per_category") or {}).get(category), expected_n)
+
+    elif chart_type == "category_count":
+        expected = {}
+        missing = 0
+        for row in rows:
+            value = row.get(x_col)
+            if value is None:
+                missing += 1
+            else:
+                key = str(value)
+                expected[key] = expected.get(key, 0) + 1
+        for category, count in (stats.get("counts") or {}).items():
+            add(f"count {category}", count, expected.get(category, 0))
+        add("count total", stats.get("n_total"), sum(expected.values()))
+        add("count missing", stats.get("missing_excluded"), missing)
+    else:
+        flag("supported independent chart audit", False)
+
+    return {"checks": checks, "check_count": len(checks), "independent": True,
+            "all_match": bool(checks) and all(check["match"] for check in checks),
+            "method": "stdlib arithmetic; independent adaptive-integration t quantiles; complete chart-family coverage",
+            "tolerance": "relative 1e-10; independent t-based intervals 2e-7"}
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +937,11 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
                         dictionary[str(name)] = {**dictionary[str(name)], **e}
 
     col_types = infer_types(columns, rows, dictionary)
+    plan = analysis_plan.compile_analysis_plan(case.raw, task_text, columns,
+                                               dictionary, col_types)
+    plan_path = os.path.join(out_dir, "analysis_plan.json")
+    with open(plan_path, "w", encoding="utf-8") as f:
+        f.write(json_dumps(plan))
 
     # ---- 3. Clean data -------------------------------------------------
     drop_dup = False
@@ -601,12 +961,14 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
     quality_path = os.path.join(out_dir, "data_quality.json")
     source_tsv = os.path.join(out_dir, "source_data.tsv")
     write_tsv(source_tsv, columns, rows)
+    replay_case_path, replay_task_path = _write_replay_inputs(
+        out_dir, raw_case, plan, dictionary, task_text)
 
     # Font resolution covers labels, explicit request text and category values;
     # checking only dictionary labels misses Chinese titles and group names.
     all_label_text = " ".join(
         [str(dictionary.get(c, {}).get("label", c)) for c in columns] +
-        [json.dumps(case.figure_requests, ensure_ascii=False),
+        [json.dumps(plan["requests"], ensure_ascii=False),
          json.dumps(rows, ensure_ascii=False, default=str)]
     )
     font_family, font_note = resolve_font(all_label_text)
@@ -617,8 +979,9 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
     # ---- 4. Route + render each figure --------------------------------
     figure_results = []
     figure_specs = {}
-    unmet = []
-    for req_raw in case.figure_requests:
+    seen_render_ids = set()
+    unmet = list(plan.get("issues") or [])
+    for req_raw in plan["requests"]:
         fig_id = str(req_raw.get("figure_id") or req_raw.get("id")
                      or f"F{len(figure_results)+1}") if isinstance(req_raw, dict) \
             else f"F{len(figure_results)+1}"
@@ -626,6 +989,9 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
         try:
             if not isinstance(req_raw, dict):
                 raise ValueError("figure request must be a JSON object")
+            if fig_id in seen_render_ids:
+                raise ValueError(f"duplicate figure_id refused: {fig_id}")
+            seen_render_ids.add(fig_id)
             req = plotting.canonicalize_request(req_raw)
             routing = plotting.route_chart(req, col_types)
             fig_spec = build_fig_spec(req, columns, clean_rows, dictionary, col_types,
@@ -640,6 +1006,10 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             fig, analysis = plotting.build_figure(fig_spec)
             if fig is None:
                 raise ValueError(analysis.get("error", "no figure"))
+            measured_visual_qa = visual_qa.solve_layout(fig, fig_spec)
+            analysis["visual_qa"] = measured_visual_qa
+            analysis.setdefault("layout_adjustment", []).extend(
+                measured_visual_qa.get("layout_adjustments") or [])
 
             # Export the exact data used by the renderer, not an unrelated raw
             # or pre-aggregation table.  Always retain the three publication
@@ -665,16 +1035,32 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             missing_formats = [f for f in sorted(supported) if f not in saved]
             failed_files = [f for f, check in files_qa.items()
                             if not check.get("exists") or check.get("non_blank") is False]
-            if numeric_qa.get("all_match") is False:
-                warnings.append("independent numerical recheck found a mismatch")
-            repro_cmd = ["python3", os.path.join(out_dir, "code", "pipeline.py"),
-                         "--case", case_path]
-            if task_path:
-                repro_cmd += ["--task", task_path]
-            repro_cmd += ["--out", out_dir]
+            if numeric_qa.get("all_match") is not True:
+                warnings.append("independent numerical recheck is incomplete or found a mismatch")
+            if not measured_visual_qa.get("ok"):
+                warnings.append(
+                    f"visual QA failed: clipped={measured_visual_qa.get('clipped_text_count')}, "
+                    f"overlaps={measured_visual_qa.get('text_overlap_count')}, "
+                    f"missing_glyphs={measured_visual_qa.get('glyphs', {}).get('missing_glyph_count')}, "
+                    f"small_fonts={measured_visual_qa.get('below_minimum_font_count')}, "
+                    f"color_ok={measured_visual_qa.get('color', {}).get('ok')}")
+            if fig_spec.get("significance"):
+                significance_analysis = analysis.get("significance")
+                if not significance_analysis:
+                    warnings.append("requested significance was not computable for the supplied groups")
+                elif not significance_analysis.get("provided") and \
+                        (significance_analysis.get("result") or {}).get("method") == "not computed":
+                    warnings.append("requested significance declined: " +
+                                    str((significance_analysis.get("result") or {}).get("reason")))
+            repro_cmd = ["python", "-B", "code/pipeline.py",
+                         "--case", "replay_case.json"]
+            if replay_task_path:
+                repro_cmd += ["--task", "task_snapshot.md"]
+            repro_cmd += ["--out", "."]
             qa = {
                 "files": files_qa,
                 "numerical": numeric_qa,
+                "visual": measured_visual_qa,
                 "missing_required_formats": missing_formats,
                 "failed_files": failed_files,
                 "warnings": warnings,
@@ -706,6 +1092,7 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
                     "spec_json": f"figure_{fig_id}_spec.json",
                     "analysis_json": f"figure_{fig_id}_analysis.json",
                     "lineage_json": f"figure_{fig_id}_lineage.json",
+                    "statistics_tsv": f"figure_{fig_id}_statistics.tsv",
                 },
                 "qa": qa,
             })
@@ -715,8 +1102,8 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             figure_results.append(_figure_error(req_raw, f"{type(exc).__name__}: {exc}",
                                                 traceback.format_exc(), figure_id=fig_id))
 
-    if not case.figure_requests:
-        unmet.append("no figure_requests present in case.json; no figures produced")
+    if not plan["requests"]:
+        unmet.append("no figure request could be compiled from case.json/task.md; no figures produced")
 
     # ---- 5. Data-to-visual map ----------------------------------------
     data_to_visual = _build_data_to_visual_map(figure_results, figure_specs)
@@ -725,9 +1112,11 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
     baseline = _baseline_comparison()
 
     # ---- 7. Assemble result.json --------------------------------------
-    _apply_file_qa(figure_results)
+    _apply_file_qa(figure_results, out_dir)
     overall = _overall_status(figure_results)
     overall["unmet"] = list(unmet)
+    if unmet and overall["overall"] == "complete":
+        overall["overall"] = "partial"
     summary = _build_summary(figure_results, quality)
     # Write quality only after font and rendering notes have been added so the
     # standalone file and result.json describe the same run.
@@ -743,9 +1132,21 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
         "data_to_visual_map": data_to_visual,
         "baseline_comparison": baseline,
         "data_quality": quality,
+        "analysis_plan": plan,
         "evidence_map": {
+            "case_input": {"path": case_path, "sha256": sha256_file(case_path)},
+            "task_input": ({"path": task_path, "sha256": sha256_file(task_path)}
+                           if task_path and os.path.isfile(task_path) else None),
             "case_snapshot": {"path": "case_snapshot.json", "sha256": case_hash},
+            "analysis_plan": {"path": "analysis_plan.json", "sha256": sha256_file(plan_path)},
+            "dataset_input": ({"path": ds.get("resolved_path"),
+                               "sha256": ds.get("source_sha256"),
+                               "bytes": ds.get("source_bytes")}
+                              if ds.get("resolved_path") else None),
             "source_data": {"path": "source_data.tsv", "sha256": sha256_file(source_tsv)},
+            "replay_case": {"path": "replay_case.json", "sha256": sha256_file(replay_case_path)},
+            "task_snapshot": ({"path": "task_snapshot.md", "sha256": sha256_file(replay_task_path)}
+                              if replay_task_path else None),
             "cleaned_data": {"path": "cleaned_data.tsv", "sha256": sha256_file(cleaned_tsv)},
             "data_quality": {"path": "data_quality.json", "sha256": sha256_file(quality_path)},
             "code_version": CODE_VERSION,
@@ -756,10 +1157,11 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             "run_plan": {
                 "started_at": started,
                 "command": shlex.join(
-                    ["python3", os.path.join(out_dir, "code", "pipeline.py"),
-                     "--case", case_path] +
-                    (["--task", task_path] if task_path else []) +
-                    ["--out", out_dir]),
+                    ["python", "-B", "code/pipeline.py",
+                     "--case", "replay_case.json"] +
+                    (["--task", "task_snapshot.md"] if replay_task_path else []) +
+                    ["--out", "."]),
+                "working_directory": "output directory",
             },
         },
         "uncertainty": _uncertainty(figure_results, font_note),
@@ -769,7 +1171,16 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             "case_path": case_path,
             "task_path": task_path or None,
             "dataset_origin": ds.get("origin"),
+            "resolved_dataset_path": ds.get("resolved_path"),
+            "source_row_index_base": 0,
+            "table": ds.get("table"),
             "query": ds.get("query"),
+            "replay_query": (case.dataset_spec.get("replay_query")
+                             if isinstance(case.dataset_spec, dict) else None),
+            "replay_table": (case.dataset_spec.get("replay_table")
+                             if isinstance(case.dataset_spec, dict) else None),
+            "replay_origin": (case.dataset_spec.get("replay_origin")
+                              if isinstance(case.dataset_spec, dict) else None),
             "tried_paths": ds.get("tried_paths"),
         },
         "generated_at": started,
@@ -788,8 +1199,14 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
         [{"kind": "runtime", "detail": u} for u in result.get("uncertainty", []) if u]
     )
 
+    result["captions"] = {"path": "captions.md"}
+    result["evidence_map"]["artifact_manifest"] = {"path": "artifact_manifest.json"}
     _bind_output_contract(result, case.output_contract)
+    captions_path = _write_captions(out_dir, result)
+    result["captions"]["sha256"] = sha256_file(captions_path)
+    result["evidence_map"]["captions"] = result["captions"]
     _write_result(out_dir, result)
+    _write_artifact_manifest(out_dir)
     return result
 
 
@@ -824,6 +1241,51 @@ def _write_figure_data(out_dir, fig_id, fig_spec, analysis):
         for i in range(len(rows))]
     with open(f"{base}_lineage.json", "w", encoding="utf-8") as f:
         f.write(json_dumps(lineage))
+    stat_rows = _statistics_rows(fig_spec, analysis)
+    if stat_rows:
+        stat_columns = list(dict.fromkeys(key for row in stat_rows for key in row))
+        write_tsv(f"{base}_statistics.tsv", stat_columns, stat_rows)
+
+
+def _statistics_rows(fig_spec, analysis):
+    stats = analysis.get("stats") or {}
+    family = analysis.get("chart_family")
+    if family in ("bar_with_error_points", "point_comparison", "boxplot_points"):
+        fields = ("n", "mean", "sd", "se", "ci95", "q1", "median", "q3",
+                  "whisker_low", "whisker_high", "outliers", "rule")
+        return [{"group": key, **{field: value.get(field) for field in fields}}
+                for key, value in stats.items() if isinstance(value, dict)]
+    if family == "correlation_heatmap":
+        return list(stats.get("records") or [])
+    if family in ("scatter", "scatter_with_fit"):
+        rows = []
+        overall = stats.get("overall_pearson") or {}
+        fit = stats.get("overall_fit") or {}
+        rows.append({"scope": "overall", "group": "pooled",
+                     "n": stats.get("n_complete_pairs"), "r": overall.get("r"),
+                     "p": overall.get("p"), "slope": fit.get("slope"),
+                     "intercept": fit.get("intercept"), "r2": fit.get("r2"),
+                     "fit_drawn": stats.get("fit_scope") == "overall"})
+        for record in stats.get("per_group") or []:
+            corr, fit = record.get("pearson") or {}, record.get("fit") or {}
+            rows.append({"scope": "group", "group": record.get("group"),
+                         "n": record.get("n"), "r": corr.get("r"), "p": corr.get("p"),
+                         "slope": fit.get("slope"), "intercept": fit.get("intercept"),
+                         "r2": fit.get("r2"),
+                         "fit_drawn": stats.get("fit_scope") == "group",
+                         "band_defined": bool((record.get("confidence_band") or {}).get("lower"))})
+        return rows
+    if family == "histogram":
+        return list(stats.get("hist_records") or [])
+    if family == "line_series":
+        return list(stats.get("trend_records") or [])
+    if family == "stacked_bar":
+        return list(stats.get("cell_states") or [])
+    if family == "category_count":
+        return [{"category": key, "count": value, "n_total": stats.get("n_total"),
+                 "missing_excluded": stats.get("missing_excluded")}
+                for key, value in (stats.get("counts") or {}).items()]
+    return []
 
 
 def _figure_error(req, message, tb=None, figure_id=None):
@@ -844,33 +1306,22 @@ def _figure_error(req, message, tb=None, figure_id=None):
     }
 
 
-def _apply_file_qa(figure_results):
-    """Run publication-file checks before assigning any overall status."""
-    checkers = {"png": figure_validation._png_stats,
-                "pdf": figure_validation._pdf_checks,
-                "svg": figure_validation._svg_checks}
+def _apply_file_qa(figure_results, out_dir):
+    """Run strict file/dimension/content checks before assigning overall status."""
+    result_path = os.path.join(out_dir, "result.json")
     for figure in figure_results:
         if figure.get("status") == "error":
             continue
         qa = figure.setdefault("qa", {})
         qa_errors = list(qa.get("errors") or [])
-        for fmt, checker in checkers.items():
-            meta = figure.get("files", {}).get(fmt, {})
-            path = meta.get("path")
-            if not path or not os.path.isfile(path):
-                check = {"ok": False, "reason": "missing export"}
-            else:
-                check = checker(path)
-                actual_hash = sha256_file(path)
-                check["sha256_match"] = actual_hash == meta.get("sha256")
-                if not check["sha256_match"]:
-                    check["ok"] = False
-                    check["reason"] = "SHA-256 mismatch"
+        checks = figure_validation.check_figure_files(figure, result_path)
+        for fmt, check in checks.items():
             qa.setdefault("files", {}).setdefault(fmt, {}).update(check)
             if not check.get("ok"):
                 qa_errors.append(f"{fmt}: {check.get('reason', 'file QA failed')}")
         qa["errors"] = qa_errors
-        qa["valid"] = not qa_errors and qa.get("numerical", {}).get("all_match") is not False
+        qa["valid"] = (not qa_errors and qa.get("numerical", {}).get("all_match") is True and
+                       qa.get("visual", {}).get("ok") is True)
         if qa_errors:
             figure["status"] = "partial"
             warnings = figure.setdefault("warnings", [])

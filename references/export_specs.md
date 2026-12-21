@@ -1,43 +1,57 @@
-# Publication-grade export specifications
+# Publication export and verification
 
-## Formats
+## Fixed-canvas formats
 
-Every figure is exported in three formats, regardless of which was requested:
+Every figure exports all three formats, even if only a subset was requested:
 
-| format | purpose | settings |
-| --- | --- | --- |
-| PDF | submission / print | TrueType fonts embedded (`pdf.fonttype=42`); vector |
-| PNG | preview / pixel QA | ≥ 300 dpi (default 600) |
-| SVG | editable source | `svg.fonttype=none` keeps text as editable `<text>` |
+| format | settings and check |
+| --- | --- |
+| PDF | vector, TrueType embedded (`pdf.fonttype=42`), MediaBox equal to requested physical size |
+| PNG | ≥300 dpi, default 600, RGBA composited over white for non-blank QA, CRC and pixel/dimension checks |
+| SVG | `svg.fonttype=none`, editable `<text>`, expected labels and dimensions verified |
 
-A requested format outside {PDF, PNG, SVG} (e.g. EMF) is recorded in
-`format_gaps`; the default three formats are still delivered — never silently
-dropped, never faked.
+An unsupported requested format is listed in `format_gaps` and makes the figure
+partial; it is never replaced silently by an extension-only fake.
 
-## Size and DPI
+Single-column default width is 89 mm and double-column width is 183 mm. Explicit
+`width_mm`/`height_mm` remains authoritative. Large heatmaps can select 183 mm
+only when width was not explicitly fixed. Export never uses `bbox_inches=tight`;
+layout changes margins and annotation arrangement, not canvas dimensions.
+Expected PNG pixels follow Matplotlib's integer canvas conversion, including its
+one-pixel floor behaviour where applicable.
 
-- Single-column width 89 mm; double-column 183 mm.  `venue`/`width_mm` map
-  through `vizkit.resolve_width_mm`.
-- DPI is `max(300, requested)`.  Vector formats are resolution-independent.
+## Fonts and measured layout
 
-## Fonts
+DejaVu Sans is the Latin default. A real installed CJK font is selected when
+required. `visual_qa.py` resolves each text artist's font file and checks glyph
+indices; missing glyphs or unresolved fonts prevent complete status. PDF font
+program embedding is checked separately.
 
-- Latin text uses DejaVu Sans (always available in matplotlib).
-- CJK labels: a real CJK font is selected when present (Noto Sans CJK,
-  WenQuanYi, SimHei, etc.).  If none exists, the limitation is recorded; tofu
-  boxes are never silently accepted as success.
-- Fonts are embedded in the PDF (checked by `validate_figures.py` looking for
-  `/FontFile*`).
+Text bounding boxes are measured on the actual figure for clipping, pairwise
+overlap, and minimum 6 pt fonts. Centre, left panel, and right titles are wrapped
+to measured width. Tick rotation and tight-layout margins are deterministic
+fixed-canvas operations. Ticks outside the axis view interval are excluded from
+QA because Matplotlib does not export them.
 
-## Deterministic byte output
+## Colour and artist evidence
 
-PDF `CreationDate/ModDate`, SVG `<dc:date>` and matplotlib's per-run random
-path/clip ids are normalised, so two runs of the same case produce
-byte-identical PDF/PNG/SVG.  This is what makes the "rerun on another machine"
-claim checkable, not just asserted.
+The visual audit reads actual alpha-composited face colours and records normal,
+grayscale, and heuristic CVD pairwise Lab distances. These matrices are screening
+heuristics, not perception experiments. Redundant marker/line/hatch/position
+encoding is recorded separately. More than eight discrete groups exceeds the
+verified channel set and is marked partial without dropping observations.
 
-## Verification
+Artist manifests record line vertex hashes, scatter offset hashes, collection
+counts, and patch counts. Numerical statistics and geometry remain authoritative
+over prose claims.
 
-`scripts/validate_figures.py` checks, per figure: PNG exists and is non-blank
-(pixel variance), PDF is non-empty with embedded fonts, SVG retains editable
-`<text>`.  It returns a per-figure report and a non-zero exit code on failure.
+## Determinism and relocation
+
+PDF dates, SVG dates, and per-run SVG IDs are normalized. Repeated runs with the
+same data produce byte-identical PDF/PNG/SVG. Validators resolve both absolute
+paths and paths relative to `result.json`, so the complete directory can move.
+
+`validate_figures.py` rejects empty/all-error deliveries and checks every figure's
+hash, PNG variance/CRC/DPI/physical size, PDF font/MediaBox, and SVG editable
+expected text. `validate.py` additionally requires non-empty successful numerical
+and visual QA and every declared output artifact.
