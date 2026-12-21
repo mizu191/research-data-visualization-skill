@@ -975,6 +975,67 @@ def main():
         empty_valid = validate_figures.main(["--result", empty_result_path])
     check("empty figure delivery is invalid", empty_valid == 1, empty_valid)
 
+    # 22. Report, data dictionary, outlier flags and the collected figure document.
+    report_text = open(os.path.join(replay_out, "report.md"), encoding="utf-8").read()
+    check("case report links every figure and its evidence",
+          "## 3. 图件" in report_text and "![F1](figure_F1.png)" in report_text and
+          "![F2](figure_F2.png)" in report_text and "Reproduction" in report_text and
+          "## 4. 统计方法" in report_text, report_text[:400])
+    dictionary_text = open(os.path.join(replay_out, "data_dictionary.md"), encoding="utf-8").read()
+    check("data dictionary describes every column with type and unit",
+          all(token in dictionary_text for token in
+              ("species", "Sepal length", "cm", "continuous", "categorical")), dictionary_text)
+    import re as _re
+    import run_case as run_case_module
+    collection_path = os.path.join(replay_out, "all_figures.pdf")
+    pages = len(_re.findall(rb"/Type\s*/Page[^s]", open(collection_path, "rb").read()))
+    check("all figures collected in one vector document",
+          pages == len(replay_result["figures"]) and
+          os.path.isfile(os.path.join(replay_out, "all_figures.png")) and
+          replay_result["figure_collection"]["pdf"]["pages"] == pages and
+          "all_figures.pdf" in {record["path"] for record in manifest["files"]},
+          (pages, replay_result.get("figure_collection")))
+    runner_buffer = io.StringIO()
+    with contextlib.redirect_stdout(runner_buffer):
+        runner_code = run_case_module.main([
+            "--case", os.path.join(workdir, "basic", "input", "case.json"),
+            "--out", os.path.join(workdir, "runner_output")])
+    runner_summary = json.loads(runner_buffer.getvalue())
+    check("single-command runner renders, validates and summarises",
+          runner_code == 0 and runner_summary["overall_status"] == "complete" and
+          runner_summary["validators"]["contract_valid"] and
+          runner_summary["validators"]["publication_files_valid"] and
+          os.path.isfile(runner_summary["outputs"]["report"]),
+          runner_summary.get("validators"))
+    partial_buffer = io.StringIO()
+    with contextlib.redirect_stdout(partial_buffer):
+        partial_runner_code = run_case_module.main([
+            "--case", os.path.join(workdir, "partial", "input", "case.json"),
+            "--out", os.path.join(workdir, "runner_partial")])
+    partial_runner = json.loads(partial_buffer.getvalue())
+    check("runner reports non-zero for an incomplete delivery without hiding outputs",
+          partial_runner_code == 1 and partial_runner["overall_status"] == "partial" and
+          partial_runner["validators"]["contract_valid"] is False and
+          os.path.isfile(partial_runner["outputs"]["result_json"]), partial_runner["validators"])
+    outlier_case = {
+        "case_id": "test_outlier_report", "output_contract": {"case_id": "string", "figures": "list"},
+        "dataset": {"name": "outliers", "rows": [{"g": "A", "v": value}
+                                                 for value in (1, 2, 3, 4, 100)],
+                    "dictionary": [{"column": "g", "label": "Group", "type": "categorical"},
+                                   {"column": "v", "label": "Value", "type": "continuous"}]},
+        "figure_requests": [{"figure_id": "O", "purpose": "distribution", "x": "v"}],
+    }
+    outlier_result, outlier_out = run_case("outlier_report", outlier_case, workdir)
+    outlier_entry = outlier_result["data_quality"]["outlier_report"]["v"]
+    cleaned_values = [row["v"] for row in csv.DictReader(
+        open(os.path.join(outlier_out, "cleaned_data.tsv"), encoding="utf-8"), delimiter="\t")]
+    check("outliers are flagged with source rows and retained",
+          outlier_entry["n_flagged"] == 1 and outlier_entry["rows"][0]["row_index"] == 4 and
+          outlier_entry["tukey_outliers"] == 1 and outlier_entry["robust_z_outliers"] == 1 and
+          cleaned_values == ["1", "2", "3", "4", "100"] and
+          "Outlier flags" in open(os.path.join(outlier_out, "report.md"), encoding="utf-8").read(),
+          outlier_entry)
+
     # Report.
     n_pass = sum(1 for _, ok, _ in CHECKS if ok)
     for name, ok, detail in CHECKS:

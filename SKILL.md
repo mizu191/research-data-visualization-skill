@@ -34,7 +34,21 @@ as zero, clipped label, or unverifiable statistic is not complete.
 
 ## Deterministic execution
 
-Resolve scripts from the loaded Skill directory. In the official runtime:
+Resolve scripts from the loaded Skill directory. Run the single entry point
+first, before any exploration, so complete deliverables are saved early within
+the execution budget:
+
+```bash
+python3 -B /skills/weekly-skill/scripts/run_case.py \
+  --case /input/case.json --task /input/task.md --out /app/output
+```
+
+It renders every requested figure, runs both strict validators, and prints one
+JSON summary (per-figure status, caption, warnings, validator results and output
+paths). Exit code 0 means both validators passed. A non-zero code does not mean
+outputs are missing: `result.json`, figures and `report.md` are still written,
+and the summary names the exact limitation to report. The two steps can also be
+run separately:
 
 ```bash
 python3 -B /skills/weekly-skill/scripts/pipeline.py \
@@ -45,9 +59,9 @@ python3 -B /skills/weekly-skill/scripts/validate_figures.py \
   --result /app/output/result.json
 ```
 
-Only Python stdlib, NumPy, and Matplotlib are required. The pipeline performs
-planning, cleaning, routing, statistics, rendering, measured layout, export,
-independent numerical checks, file validation, and replay packaging in one run.
+Only Python stdlib, NumPy, and Matplotlib are required; a typical case finishes
+in well under a minute. Do not run `test_pipeline.py` while solving a case: it
+is the maintainers' regression suite and takes about a minute.
 
 ## Routing and statistical semantics
 
@@ -131,9 +145,14 @@ semantics, file hashes, measured visual QA, independent numerical QA, and:
 - `figure_N_statistics.tsv`: plotted group/pair/bin/fit/cell statistics;
 - PDF, PNG, and SVG with hashes and physical-dimension checks.
 
-The output also contains `analysis_plan.json`, `data_quality.json`, source and
-cleaned TSVs, `captions.md`, complete hashed `artifact_manifest.json`, code
-snapshots, `replay_case.json`, `source_data.tsv`, and optional `task_snapshot.md`.
+The output also contains `analysis_plan.json`, `data_quality.json` (including
+per-column outlier flags from Tukey 1.5×IQR fences and robust z-scores, reported
+with source rows and never removed unless requested), source and cleaned TSVs,
+`captions.md`, `data_dictionary.md`, `report.md` (a readable report that embeds
+every figure with its caption, statistics, test results and limitations),
+`all_figures.pdf` (one vector page per figure) with an `all_figures.png`
+overview, a complete hashed `artifact_manifest.json`, code snapshots,
+`replay_case.json`, `source_data.tsv`, and optional `task_snapshot.md`.
 Run the recorded relocatable command from the output directory:
 
 ```bash
@@ -145,7 +164,22 @@ and after copying the complete output directory. Figure PDF/PNG/SVG bytes are
 deterministic; timestamps and machine-specific source paths in result metadata
 may differ.
 
-## Verification
+## After the run
+
+1. Read the printed summary and `report.md`. Open `all_figures.png` (or the
+   individual PNGs) and confirm that the figures answer the task and show no
+   occlusion that the automated checks cannot judge.
+2. If a request is unresolved, a figure is partial, or a test was declined, do
+   not repair the figure by hand. Fix the request only when the task text
+   clearly supplies the missing field, re-run the same command, and keep the
+   earlier limitation in the record.
+3. State the result in the final answer: `case_id`, overall status, each
+   figure's id, chart type and caption, the key statistics and test results from
+   the report, outlier and missing-data counts, every remaining limitation from
+   `uncertainty`, and the paths of `report.md`, `all_figures.pdf` and
+   `result.json`. Never describe a partial figure as complete.
+
+## Verification (maintainers only)
 
 ```bash
 python3 -B /skills/weekly-skill/scripts/test_pipeline.py
@@ -154,6 +188,7 @@ python3 -B /skills/weekly-skill/scripts/test_pipeline.py
 The suite covers numerical kernels, missing/sentinel/duplicate data, small n,
 constant variables, explicit fit layers, NA heatmaps, histogram counts,
 composition states, datetime, technical replicates, inference design, long panel
-titles, group-channel limits, strict validators, deterministic exports, and
-same-output/relocated replay. Inspect representative PNGs after automation;
-heuristic colour and bounding-box checks do not replace scientific visual review.
+titles, group-channel limits, outlier flags, the report and collected figure
+document, the single-command runner, strict validators, deterministic exports,
+and same-output/relocated replay. `references/reuse_guide.md` lists the reusable
+theme, palette, statistics and QA functions together with a review checklist.

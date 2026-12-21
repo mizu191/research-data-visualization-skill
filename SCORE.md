@@ -1,18 +1,11 @@
-# v4 候选版状态
+# 版本与得分记录
 
-- code_version: 4.0.0
-- official_status: not yet submitted
-- official_score: pending; no score is claimed in this bundle
-- compatibility_baseline: v2 attempt 172754, 77.6667/100
-- other_archive: v1 attempt 165191, 70/100; v3 attempt 172997, 76.6667/100
-- archives: preserved separately; no archive was overwritten
+| 版本 | attempt | 官方得分 | 说明 |
+| --- | --- | --- | --- |
+| v1 | 165191 | 70 | 首版流水线 |
+| v2 | 172754 | 77.6667 | 契约绑定、类型化状态、SQLite 查询、独立数值复核 |
+| v3 | 172997 | 76.6667 | 加强统计与导出核验，得分略降 |
+| v4 | 173653 | 77 | 重构架构：显式拟合层、实测排版与字形 QA、可搬迁重放 |
+| v5 | 待提交 | 未知 | 案例报告、数据字典、异常值报告、图件合集、单命令入口、可复用指南 |
 
-## 本地验收
-
-- 完整回归连续三轮：111/111、111/111、111/111，退出码均为 0。
-- 真实 Iris 与 UCI Wine SQLite：各三个独立进程，六份结果均为 complete，并通过结构与出版文件验证。
-- 跨轮比较 36 个 PDF/PNG/SVG，SHA-256 均一致；六份 artifact manifest 的路径、字节数和哈希全部复核通过。
-- SQLite 查询契约、同目录与搬迁重放、未知列拒绝、缺失堆叠组件和重定位路径隔离均有定向回归。
-- Concrete 官方材料为本地无法读取的旧式 XLS；未声称完成该真实文件验证，也未加入新的读取依赖。
-
-若本次正式得分低于 v2，后续应回到 `archive/v2_score77.6667/` 比较高评分基线，保留有精确测试支撑的修复，不回滚为未经验证的整体旧行为。
+历次版本的提交快照保存在 `archive/`，均未覆盖。v5 在 v4 引擎上只增加交付物与入口，不改变已通过验证的统计和绘图行为。

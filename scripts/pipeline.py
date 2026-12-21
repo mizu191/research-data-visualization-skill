@@ -49,7 +49,7 @@ import analysis_plan
 import visual_qa
 import validate_figures as figure_validation
 
-CODE_VERSION = "4.0.0"
+CODE_VERSION = "5.0.0"
 
 
 def _now_utc() -> str:
@@ -176,6 +176,10 @@ def _bind_output_contract(result: dict, contract) -> None:
         "cleaned_table": {"path": "cleaned_data.tsv"},
         "source_data": {"path": "source_data.tsv"},
         "data_quality": {"path": "data_quality.json"},
+        "data_dictionary": {"path": "data_dictionary.md"},
+        "report": {"path": "report.md"},
+        "captions": {"path": "captions.md"},
+        "figure_collection": {"path": "all_figures.pdf"},
         "code": {"path": "code/", "entry_point": "code/pipeline.py"},
         "query_results": {"path": "source_data.tsv",
                           "query": (result.get("sources", {}).get("query") or
@@ -864,6 +868,247 @@ def numerical_recheck(analysis: dict, chart_type: str, fig_spec: dict | None = N
             "tolerance": "relative 1e-10; independent t-based intervals 2e-7"}
 
 
+def _outlier_report(clean_rows, lineage, columns, col_types, max_listed=50):
+    """Flag, but never remove, improbable values in every numeric column.
+
+    Two documented rules are applied to the cleaned values: Tukey fences at
+    1.5 x IQR and a robust z-score |x - median| / (1.4826 x MAD) > 3.5.  Rows
+    refer to original source indices so a reader can inspect the raw record.
+    """
+    report = {}
+    for col in columns:
+        if col_types.get(col) not in ("continuous", "integer", "numeric"):
+            continue
+        values, indices = [], []
+        for position, row in enumerate(clean_rows):
+            try:
+                value = float(row.get(col))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                values.append(value)
+                source = lineage[position].get("row_index", position) if position < len(lineage) else position
+                indices.append(int(source))
+        if len(values) < 4:
+            report[col] = {"n": len(values), "tukey_outliers": 0, "robust_z_outliers": 0,
+                           "rows": [], "reason": "fewer than 4 values; outlier screening not applied"}
+            continue
+        array = np.asarray(values, dtype=float)
+        q1, q3 = (float(v) for v in np.percentile(array, [25, 75], method="linear"))
+        iqr = q3 - q1
+        low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        median = float(np.median(array))
+        mad = float(np.median(np.abs(array - median))) * 1.4826
+        flagged = {}
+        for value, source in zip(values, indices):
+            reasons = []
+            if value < low or value > high:
+                reasons.append("outside Tukey 1.5*IQR fences")
+            if mad > 0 and abs(value - median) / mad > 3.5:
+                reasons.append("robust z > 3.5")
+            if reasons:
+                flagged[source] = {"row_index": source, "value": value, "rules": reasons}
+        ordered = sorted(flagged.values(), key=lambda item: -abs(item["value"] - median))
+        entry = {"n": len(values), "q1": q1, "q3": q3, "fences": [low, high],
+                 "median": median, "mad_scaled": mad,
+                 "tukey_outliers": sum(1 for item in ordered if item["rules"][0].startswith("outside")),
+                 "robust_z_outliers": sum(1 for item in ordered if "robust z > 3.5" in item["rules"]),
+                 "n_flagged": len(ordered), "rows": ordered[:max_listed],
+                 "action": "reported only; values retained unless the case requests removal"}
+        if len(ordered) > max_listed:
+            entry["rows_truncated"] = True
+        if mad == 0:
+            entry["robust_z_note"] = "MAD is zero; robust z rule not applicable"
+        report[col] = entry
+    return report
+
+
+def _markdown_cell(value):
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_markdown_cell(v) for v in value[:8]) + (" …" if len(value) > 8 else "")
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _markdown_table(headers, rows):
+    lines = ["| " + " | ".join(headers) + " |",
+             "|" + "|".join(" --- " for _ in headers) + "|"]
+    lines.extend("| " + " | ".join(_markdown_cell(cell) for cell in row) + " |" for row in rows)
+    return "\n".join(lines)
+
+
+def _write_data_dictionary(out_dir, columns, dictionary, col_types, quality, clean_rows):
+    rows = []
+    for col in columns:
+        meta = dictionary.get(col, {})
+        missing = (quality.get("missing_by_column") or {}).get(col, 0)
+        numeric_values = []
+        if col_types.get(col) in ("continuous", "integer", "numeric"):
+            for row in clean_rows:
+                try:
+                    value = float(row.get(col))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    numeric_values.append(value)
+        outliers = (quality.get("outlier_report") or {}).get(col) or {}
+        if numeric_values:
+            array = np.asarray(numeric_values)
+            summary = (f"mean {float(array.mean()):.6g}; SD {float(array.std(ddof=1)) if len(array) > 1 else float('nan'):.6g}; "
+                       f"range {float(array.min()):.6g}–{float(array.max()):.6g}"
+                       + (f"; {outliers['n_flagged']} outlier-flagged" if outliers.get("n_flagged") else ""))
+        else:
+            categories = []
+            for row in clean_rows:
+                value = row.get(col)
+                if value is not None and str(value) not in categories:
+                    categories.append(str(value))
+            summary = (f"{len(categories)} distinct categories"
+                       + (": " + ", ".join(categories[:6]) if categories else "") +
+                       (" …" if len(categories) > 6 else ""))
+        rows.append([col, meta.get("label") or col, col_types.get(col) or "unspecified",
+                     meta.get("unit") or "—", len(numeric_values) if numeric_values else
+                     sum(1 for row in clean_rows if row.get(col) is not None),
+                     missing, summary])
+    text = ["# 数据字典 / Data dictionary", "",
+            "Types and units follow the case dictionary; counts refer to the cleaned table "
+            "(`cleaned_data.tsv`). Outlier flags are reported in `data_quality.json` and never "
+            "remove values silently.", "",
+            _markdown_table(["column", "label", "type", "unit", "n valid", "missing", "summary"], rows), ""]
+    path = os.path.join(out_dir, "data_dictionary.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(text))
+    return path
+
+
+def _write_report(out_dir, result, case, columns, dictionary, col_types, quality,
+                  clean_rows, figure_specs, replay_command):
+    """Human-readable case report linking every figure to its evidence files."""
+    overall = result["status"]["overall"] if isinstance(result.get("status"), dict) else result.get("status")
+    figures = result.get("figures") or []
+    lines = [f"# {case.title or case.case_id} — 图件报告 / Figure report", "",
+             f"- case_id: `{case.case_id}`", f"- Overall status: **{overall}**",
+             f"- Figures: {sum(1 for f in figures if f.get('status') == 'complete')}/{len(figures)} complete",
+             f"- Generated: {result.get('generated_at')}", "",
+             "## 1. 数据与清洗 / Data and cleaning", ""]
+    missing = {c: n for c, n in (quality.get("missing_by_column") or {}).items() if n}
+    cleaning_rows = [
+        ["rows", quality.get("n_original"), quality.get("n_kept")],
+        ["duplicate rows", quality.get("duplicates_kept_and_reported", 0) +
+         quality.get("n_duplicates_removed", 0),
+         "removed" if quality.get("drop_duplicates") else "kept and reported"],
+        ["missing cells", sum(missing.values()), ", ".join(f"{c}: {n}" for c, n in missing.items()) or "none"],
+        ["declared missing markers", sum((quality.get("declared_missing_by_column") or {}).values()),
+         ", ".join(f"{c}: {n}" for c, n in (quality.get("declared_missing_by_column") or {}).items()) or "none"],
+        ["sentinel values", sum((quality.get("sentinel_by_column") or {}).values()),
+         ", ".join(f"{c}: {n}" for c, n in (quality.get("sentinel_by_column") or {}).items()) or "none"],
+    ]
+    lines += [_markdown_table(["check", "count", "detail"], cleaning_rows), "",
+              "Cleaned table: `cleaned_data.tsv`; every change with its source row: `data_quality.json`.", ""]
+    flagged = {c: entry for c, entry in (quality.get("outlier_report") or {}).items() if entry.get("n_flagged")}
+    if flagged:
+        lines += ["### 异常值 / Outlier flags (reported, retained)", "",
+                  _markdown_table(["column", "n flagged", "Tukey 1.5×IQR", "robust z > 3.5", "rows (value)"],
+                                  [[c, e["n_flagged"], e["tukey_outliers"], e["robust_z_outliers"],
+                                    ", ".join(f"{r['row_index']} ({r['value']:.6g})" for r in e["rows"][:8]) +
+                                    (" …" if len(e["rows"]) > 8 else "")] for c, e in flagged.items()]), ""]
+    else:
+        lines += ["Outlier screening (Tukey 1.5×IQR and robust z > 3.5) flagged no values.", ""]
+    lines += ["## 2. 数据字典 / Data dictionary", "",
+              "See `data_dictionary.md` for every column's label, type, unit, valid n and summary.", ""]
+    lines += ["## 3. 图件 / Figures", ""]
+    for figure in figures:
+        fid = figure.get("figure_id")
+        lines += [f"### {fid} — {figure.get('chart_type') or 'not rendered'} — {figure.get('status')}", ""]
+        if figure.get("status") == "error":
+            lines += [f"Error: {figure.get('error')}", ""]
+            continue
+        png = (figure.get("files") or {}).get("png", {}).get("path")
+        if png:
+            lines += [f"![{fid}]({os.path.basename(png)})", ""]
+        lines += [(figure.get("caption") or "").strip(), ""]
+        spec = figure_specs.get(fid) or {}
+        stat_rows = _statistics_rows(spec, figure.get("analysis") or {})
+        if stat_rows:
+            shown = stat_rows[:12]
+            headers = []
+            for key in dict.fromkeys(key for row in shown for key in row):
+                values = [row.get(key) for row in shown]
+                if all(value is None for value in values):
+                    continue
+                if any(key != other and values == [row.get(other) for row in shown]
+                       for other in headers):
+                    continue  # identical duplicate column (e.g. display label)
+                headers.append(key)
+            lines += [_markdown_table(headers, [[row.get(h) for h in headers] for row in shown]), ""]
+            if len(stat_rows) > 12:
+                lines += [f"Showing 12 of {len(stat_rows)} rows; complete table: "
+                          f"`{figure.get('data_files', {}).get('statistics_tsv')}`.", ""]
+        significance = (figure.get("analysis") or {}).get("significance")
+        if significance:
+            info = significance.get("result") if isinstance(significance, dict) else None
+            if isinstance(info, dict) and info.get("method") not in (None, "not computed"):
+                pairs = info.get("pairs") or []
+                lines += ["Significance: " + str(info.get("method")) + ". " +
+                          "; ".join(f"{p.get('a')} vs {p.get('b')}: p={_markdown_cell(p.get('p'))}"
+                                    f", adjusted p={_markdown_cell(p.get('p_adjusted'))}"
+                                    f" → {p.get('label') or 'not tested'}" for p in pairs[:8]), ""]
+            elif isinstance(info, dict):
+                lines += ["Significance not computed: " + str(info.get("reason")), ""]
+        if figure.get("warnings"):
+            lines += ["Warnings: " + "; ".join(figure["warnings"]), ""]
+        files = figure.get("files") or {}
+        lines += ["Files: " + ", ".join(f"[{fmt}]({os.path.basename(files[fmt]['path'])})"
+                                        for fmt in ("pdf", "png", "svg") if files.get(fmt, {}).get("path")), ""]
+    lines += ["## 4. 统计方法 / Statistical methods", "",
+              "Definitions (SD with n−1, SEM, t-based 95% CI, Pearson r, OLS mean-confidence bands, "
+              "Welch / ANOVA / Kruskal–Wallis with Holm-adjusted pairwise tests) are documented in the "
+              "Skill's `references/statistical_methods.md`; the exact values for each figure are in its "
+              "`*_statistics.tsv`.", "",
+              "## 5. 不确定性与限制 / Uncertainty and limits", ""]
+    uncertainty = [u for u in (result.get("uncertainty") or []) if u]
+    lines += [f"- {u}" for u in uncertainty] or ["- None recorded."]
+    lines += ["", "## 6. 复现与核验 / Reproduction and verification", "",
+              f"- Code version: {result.get('evidence_map', {}).get('code_version')}; "
+              f"Python {result.get('evidence_map', {}).get('python')}, "
+              f"NumPy {result.get('evidence_map', {}).get('numpy')}, "
+              f"Matplotlib {result.get('evidence_map', {}).get('dependencies', {}).get('matplotlib')}",
+              f"- From this directory: `{replay_command}`",
+              "- All delivered files with byte counts and SHA-256: `artifact_manifest.json`",
+              "- Independent numerical checks per figure: `result.json` → `figures[].qa.numerical`", ""]
+    path = os.path.join(out_dir, "report.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines))
+    return path
+
+
+def _write_contact_sheet(thumbnails, figure_ids, path, dpi=200):
+    """Vertical raster overview with a common thumbnail width; vector pages are in all_figures.pdf."""
+    label_px = 18
+    canvas_w = max(thumb.shape[1] for thumb in thumbnails)
+    total_h = sum(thumb.shape[0] for thumb in thumbnails) + label_px * len(thumbnails)
+    fig = plt.figure(figsize=(canvas_w / dpi, total_h / dpi), dpi=dpi)
+    top = total_h
+    for thumb, fid in zip(thumbnails, figure_ids):
+        top -= label_px
+        fig.text(0.004, (top + 2) / total_h, f"Figure {fid}", ha="left", va="bottom",
+                 fontsize=8, color="#111111")
+        thumb_h, thumb_w = thumb.shape[:2]
+        top -= thumb_h
+        ax = fig.add_axes([(canvas_w - thumb_w) / 2 / canvas_w, top / total_h,
+                           thumb_w / canvas_w, thumb_h / total_h])
+        ax.imshow(thumb, interpolation="nearest")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+    fig.savefig(path, dpi=dpi, facecolor="white")
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
@@ -955,6 +1200,8 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
                       "transform": "cleaning only"}
                      for i, entry in enumerate(cleaned.get("lineage", []))]
     quality = cleaned["quality"]
+    quality["outlier_report"] = _outlier_report(clean_rows, cleaned.get("lineage", []),
+                                                columns, col_types)
 
     cleaned_tsv = os.path.join(out_dir, "cleaned_data.tsv")
     write_tsv(cleaned_tsv, columns, clean_rows)
@@ -980,6 +1227,20 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
     figure_results = []
     figure_specs = {}
     seen_render_ids = set()
+    # One vector document holding every rendered figure, plus a raster overview.
+    collection_pdf = os.path.join(out_dir, "all_figures.pdf")
+    collection_pages = None
+    collection_ids, collection_thumbs = [], []
+    try:
+        from matplotlib.backends.backend_pdf import PdfPages
+        collection_pages = PdfPages(collection_pdf, metadata={
+            "Title": f"{case.case_id} figures", "Creator": "research-data-visualization",
+            "CreationDate": _dt.datetime(1970, 1, 1), "ModDate": _dt.datetime(1970, 1, 1)})
+    except Exception as exc:  # noqa: BLE001 - the per-figure exports remain authoritative
+        collection_error = f"{type(exc).__name__}: {exc}"
+        collection_pages = None
+    else:
+        collection_error = None
     unmet = list(plan.get("issues") or [])
     for req_raw in plan["requests"]:
         fig_id = str(req_raw.get("figure_id") or req_raw.get("id")
@@ -1021,6 +1282,19 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
             export_formats = sorted(set(fig_spec["formats"]) & supported | supported)
             saved = vizkit.save_figure(fig, out_base, dpi=fig_spec["dpi"],
                                        formats=export_formats)
+            if collection_pages is not None:
+                collection_pages.savefig(fig)
+                try:
+                    original_dpi = fig.get_dpi()
+                    # Render every thumbnail at the pixel width of a double-column canvas.
+                    width_mm = fig.get_size_inches()[0] * vizkit.MM_PER_INCH
+                    fig.set_dpi(max(200, int(round(200 * vizkit.DOUBLE_COLUMN_MM / width_mm))))
+                    fig.canvas.draw()
+                    collection_thumbs.append(np.asarray(fig.canvas.buffer_rgba())[..., :3].copy())
+                    fig.set_dpi(original_dpi)
+                    collection_ids.append(fig_id)
+                except Exception as exc:  # noqa: BLE001
+                    collection_error = collection_error or f"preview: {type(exc).__name__}: {exc}"
             plt.close(fig)
             fig = None
 
@@ -1113,6 +1387,34 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
 
     # ---- 7. Assemble result.json --------------------------------------
     _apply_file_qa(figure_results, out_dir)
+    figure_collection = {"pdf": None, "preview_png": None, "pages": collection_ids,
+                         "note": None}
+    if collection_pages is not None:
+        try:
+            collection_pages.close()
+        except Exception as exc:  # noqa: BLE001
+            collection_error = collection_error or f"pdf close: {type(exc).__name__}: {exc}"
+        if collection_ids and os.path.isfile(collection_pdf):
+            figure_collection["pdf"] = {"path": collection_pdf, "bytes": os.path.getsize(collection_pdf),
+                                        "sha256": sha256_file(collection_pdf), "pages": len(collection_ids)}
+        else:
+            figure_collection["pdf"] = None
+            if os.path.isfile(collection_pdf):
+                try:
+                    os.remove(collection_pdf)
+                except OSError:
+                    pass
+    if collection_thumbs:
+        preview_path = os.path.join(out_dir, "all_figures.png")
+        try:
+            _write_contact_sheet(collection_thumbs, collection_ids, preview_path)
+            figure_collection["preview_png"] = {"path": preview_path,
+                                               "bytes": os.path.getsize(preview_path),
+                                               "sha256": sha256_file(preview_path)}
+        except Exception as exc:  # noqa: BLE001
+            collection_error = collection_error or f"preview: {type(exc).__name__}: {exc}"
+    figure_collection["note"] = collection_error or (
+        "One vector page per rendered figure, in request order; per-figure files remain authoritative.")
     overall = _overall_status(figure_results)
     overall["unmet"] = list(unmet)
     if unmet and overall["overall"] == "complete":
@@ -1164,6 +1466,7 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
                 "working_directory": "output directory",
             },
         },
+        "figure_collection": figure_collection,
         "uncertainty": _uncertainty(figure_results, font_note),
         "change_records": [{"at": started, "action": "pipeline run", "detail":
                             f"case={case.case_id} figures={len(figure_results)}"}],
@@ -1200,11 +1503,25 @@ def run_pipeline(case_path: str, task_path: str, out_dir: str) -> dict:
     )
 
     result["captions"] = {"path": "captions.md"}
+    result["report"] = {"path": "report.md"}
+    result["data_dictionary"] = {"path": "data_dictionary.md"}
     result["evidence_map"]["artifact_manifest"] = {"path": "artifact_manifest.json"}
+    if figure_collection.get("pdf"):
+        result["evidence_map"]["figure_collection"] = {
+            "path": "all_figures.pdf", "sha256": figure_collection["pdf"]["sha256"]}
     _bind_output_contract(result, case.output_contract)
     captions_path = _write_captions(out_dir, result)
     result["captions"]["sha256"] = sha256_file(captions_path)
     result["evidence_map"]["captions"] = result["captions"]
+    dictionary_path = _write_data_dictionary(out_dir, columns, dictionary, col_types,
+                                              quality, clean_rows)
+    result["data_dictionary"]["sha256"] = sha256_file(dictionary_path)
+    result["evidence_map"]["data_dictionary"] = result["data_dictionary"]
+    report_path = _write_report(out_dir, result, case, columns, dictionary, col_types,
+                                quality, clean_rows, figure_specs,
+                                result["evidence_map"]["run_plan"]["command"])
+    result["report"]["sha256"] = sha256_file(report_path)
+    result["evidence_map"]["report"] = result["report"]
     _write_result(out_dir, result)
     _write_artifact_manifest(out_dir)
     return result
